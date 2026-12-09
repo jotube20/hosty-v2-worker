@@ -172,7 +172,10 @@ def is_authorized() -> bool:
     secret = _get_effective_master_secret()
     if not secret:
         return False
-    provided = request.headers.get("Authorization", "")
+    if "X-Hosty-Secret" in request.headers:
+        provided = request.headers.get("X-Hosty-Secret", "")
+    else:
+        provided = request.headers.get("Authorization", "")
     if not provided or not isinstance(provided, str):
         return False
     return hmac.compare_digest(provided.encode("utf-8"), secret.encode("utf-8"))
