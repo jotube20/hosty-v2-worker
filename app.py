@@ -2519,6 +2519,10 @@ _STALLING_REPLY_RE = re.compile(
     r"(سأقوم بقراءة|سأقرأ الكود|سأفحص الكود|سأقوم بفحص|سأبحث في|جاري قراءة|دعني أقرأ|سأتحقق من الملف)",
     re.IGNORECASE,
 )
+_FALSE_EDIT_CLAIM_RE = re.compile(
+    r"(لقد قمت بتعديل|قمت بتعديل|(?<!ي)تم تعديل (?:ال)?(?:كود|ملف)|قمت بتغيير (?:ال)?كود|عدّ?لت (?:ال)?(?:كود|ملف))",
+    re.IGNORECASE,
+)
 _CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]
 _CHAT_TOTAL_BUDGET_SECONDS = 32.0
 _CHAT_CF_TIMEOUT = 12.0
@@ -3430,6 +3434,38 @@ def _run_ai_chat_loop(
                     mode = "diff"
         if mode == "choice":
             mode = "chat"
+
+    # Anti-hallucination guard: never allow claiming the code was edited when patch is null
+    if not has_patch_dict and _FALSE_EDIT_CLAIM_RE.search(reply_text):
+        if time_left() >= 8.0:
+            messages.append({"role": "assistant", "content": json.dumps(final_response, ensure_ascii=False)})
+            messages.append({
+                "role": "user",
+                "content": (
+                    "CRITICAL: You claimed you modified the code, but patch is null so NOTHING was edited. "
+                    "You MUST immediately return action='final' with mode='diff' and a real patch "
+                    "({file, old_code, new_code, focus_line}) copied verbatim from the file lines in context — "
+                    "or, if you do not have the exact lines yet, explain honestly without claiming you edited anything."
+                ),
+            })
+            claim_retry = llm(messages, 2400)
+            if claim_retry:
+                final_response = claim_retry
+                retried_text = _extract_reply_text(claim_retry)
+                if retried_text:
+                    reply_text = retried_text
+                raw_patch = claim_retry.get("patch")
+                has_patch_dict = isinstance(raw_patch, dict) and bool(raw_patch.get("old_code")) and "new_code" in raw_patch
+                if has_patch_dict:
+                    mode = "diff"
+                else:
+                    retry_mode = str(claim_retry.get("mode", mode)).strip().lower()
+                    mode = retry_mode if retry_mode in {"chat", "choice", "diff"} else "chat"
+        if not has_patch_dict and _FALSE_EDIT_CLAIM_RE.search(reply_text):
+            reply_text = (
+                "ملاحظة: لم يتم تعديل الملف فعلياً بعد — اكتب (عدّل السطر كذا) لتجهيز زر تطبيق التعديل.\n\n"
+                + reply_text
+            )
 
     if mode == "diff" and has_patch_dict:
         p_file = str(raw_patch.get("file") or attach_file or detect_main_file(folder) or "").strip().replace("\\", "/")
