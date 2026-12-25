@@ -38,6 +38,12 @@ if not MASTER_SECRET:
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+AI_PRIMARY_URL = os.getenv("AI_PRIMARY_URL", "").strip()
+AI_PRIMARY_KEY = os.getenv("AI_PRIMARY_KEY", "").strip()
+AI_PRIMARY_MODELS = os.getenv("AI_PRIMARY_MODELS", "").strip()
+AI_SECONDARY_URL = os.getenv("AI_SECONDARY_URL", "").strip()
+AI_SECONDARY_KEY = os.getenv("AI_SECONDARY_KEY", "").strip()
+AI_SECONDARY_MODELS = os.getenv("AI_SECONDARY_MODELS", "").strip()
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip()
 CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
 ALLOW_AUTO_INSTALL = os.getenv("ALLOW_AUTO_INSTALL", "false").lower() == "true"
@@ -2470,7 +2476,16 @@ def call_llm_for_fix(error_log: str, filename: str, file_content: str) -> dict |
 
 
 def _has_ai_keys() -> bool:
-    return bool(GEMINI_API_KEY or GROQ_API_KEY or OPENAI_API_KEY or (CF_ACCOUNT_ID and CF_API_TOKEN))
+    has_primary = bool(AI_PRIMARY_URL and AI_PRIMARY_KEY and AI_PRIMARY_MODELS)
+    has_secondary = bool(AI_SECONDARY_URL and AI_SECONDARY_KEY and AI_SECONDARY_MODELS)
+    return bool(
+        has_primary
+        or has_secondary
+        or GEMINI_API_KEY
+        or GROQ_API_KEY
+        or OPENAI_API_KEY
+        or (CF_ACCOUNT_ID and CF_API_TOKEN)
+    )
 
 
 def _list_project_files(folder: str, limit: int = 50) -> tuple[list[str], int]:
@@ -2503,7 +2518,7 @@ def _strip_emojis(text: str) -> str:
 # NATIVE TOOL-CALLING AI CHAT AGENT (/api/ai_chat)
 # ==============================================================================
 _CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]  # used by _ai_diagnose_crash_ar
-_AGENT_CF_MODELS = ("@cf/openai/gpt-oss-120b", "@cf/qwen/qwen3-30b-a3b-fp8")
+_AGENT_CF_MODELS = ("@cf/qwen/qwen3-30b-a3b-fp8",)
 MAX_TOOL_ROUNDS = 4
 _CHAT_AGENT_DEADLINE_SECONDS = 45.0
 _CHAT_AGENT_HTTP_TIMEOUT = 25.0
@@ -3085,20 +3100,24 @@ def _build_ai_chat_system_prompt() -> str:
         "You are Hosty AI Assistant (مساعد هوستي), an expert software & bot engineering agent on the Hosty platform.\n"
         "RULES:\n"
         "1. Language: Always reply to the user in clear, natural Arabic matching their tone/dialect, without emojis.\n"
-        "2. Evidence & Root-Cause First: No source code is preloaded. Never guess, invent filenames/line numbers, or say 'لا أعلم / معرفش' without checking. "
+        "2. Clarify Vague Reports First: If the user's message is vague (e.g., 'الأمر بايظ' or 'الخط مش شغال' without naming the command or describing what happens in Discord), "
+        "DO NOT guess a random file or call `propose_edit`. Ask 1 short, clear Arabic clarifying question first.\n"
+        "3. Evidence & Root-Cause First: No source code is preloaded. Never guess, invent filenames/line numbers, or say 'لا أعلم / معرفش' without checking. "
         "Use `list_files`, `search_code`, and `read_lines` across any language or directory structure to inspect actual code and trace the true root cause "
         "(e.g., trace both read and write/save paths rather than applying superficial bandages). "
+        "When diagnosing a real bot issue, cross-check console errors, config/settings files (prefix, channel IDs, expired Discord CDN image URLs, missing intents), "
+        "and the actual command handler together before concluding or proposing an edit. "
         "When searching for a command or feature (e.g., `tax`), check `list_files` and inspect ALL relevant `search_code` hits across command folders "
         "(such as `commands/`, `cogs/`, `handlers/`) as well as the entry file before concluding you found the right file. "
         "To stay within the tight round and time budget, batch independent tool calls (e.g., `list_files`, multiple `search_code` or `read_lines` calls) "
         "in parallel in the same round whenever possible.\n"
-        "3. Proposing Edits (`propose_edit`): Whenever the user asks to fix, edit, add, or change code — or once you confirm a concrete code bug fix — "
+        "4. Proposing Edits (`propose_edit`): Whenever the user asks to fix, edit, add, or change code — or once you confirm a concrete code bug fix — "
         "read the exact target lines with `read_lines` first, then call `propose_edit(file, old_code, new_code, summary_ar)` with verbatim raw `old_code` "
         "(never include `NNN | ` line numbers). If `propose_edit` returns `verification_failed`, use `surrounding_real_lines` and `error` to self-correct immediately.\n"
-        "4. No Cosmetic / Speculative Edits: NEVER make cosmetic, comment-only, formatting-only, or no-op edits. "
+        "5. No Cosmetic / Speculative Edits: NEVER make cosmetic, comment-only, formatting-only, or no-op edits. "
         "If the user asks to fix something without describing the symptom and the inspected code has no clear bug, DO NOT call `propose_edit`. "
         "Instead, briefly explain how the code currently works (file path + key behavior) and ask the user what exact error or unexpected behavior they are seeing.\n"
-        "5. Truthfulness & Security: NEVER claim code was edited or a patch is ready unless `propose_edit` returned `verified_ready` in this turn "
+        "6. Truthfulness & Security: NEVER claim code was edited or a patch is ready unless `propose_edit` returned `verified_ready` in this turn "
         "(the user applies the verified diff from the UI card). Never read or expose `.env` or secret values; refer only to variable names. "
         "Politely decline requests completely unrelated to the hosted project."
     )
@@ -3240,6 +3259,7 @@ def _clean_assistant_text(raw_content: object) -> str:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.IGNORECASE | re.DOTALL)
     if re.search(r"</think>", text, flags=re.IGNORECASE):
         text = re.split(r"</think>", text, flags=re.IGNORECASE)[-1]
+    text = re.sub(r"<think>[\s\S]*$", "", text, flags=re.IGNORECASE)
     text = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", text, flags=re.IGNORECASE)
     return _strip_emojis(text.strip())
 
@@ -3308,6 +3328,87 @@ def _normalize_response_tool_calls(message: dict, round_idx: int) -> list[dict]:
     return normalized
 
 
+def _normalize_openai_chat_url(raw_url: str) -> str:
+    """Auto-append /chat/completions when endpoint URL ends with /v1 or /v1/."""
+    url = (raw_url or "").strip()
+    if not url:
+        return ""
+    trimmed = url.rstrip("/")
+    if trimmed.endswith("/v1"):
+        return f"{trimmed}/chat/completions"
+    return url
+
+
+def _parse_csv_models(raw_models: str) -> list[str]:
+    return [m.strip() for m in (raw_models or "").split(",") if m.strip()]
+
+
+def _build_chat_agent_providers() -> list[dict[str, str]]:
+    """Build ordered 3-tier OpenAI-compatible provider waterfall: primary -> secondary -> cloudflare."""
+    providers: list[dict[str, str]] = []
+    tiers = (
+        ("primary", AI_PRIMARY_URL, AI_PRIMARY_KEY, AI_PRIMARY_MODELS),
+        ("secondary", AI_SECONDARY_URL, AI_SECONDARY_KEY, AI_SECONDARY_MODELS),
+    )
+    for tier_name, raw_url, raw_key, raw_models in tiers:
+        ep_url = _normalize_openai_chat_url(raw_url)
+        api_key = (raw_key or "").strip()
+        models = _parse_csv_models(raw_models)
+        if ep_url and api_key and models:
+            for model_id in models:
+                providers.append({
+                    "tier": tier_name,
+                    "url": ep_url,
+                    "api_key": api_key,
+                    "model": model_id,
+                })
+
+    if CF_ACCOUNT_ID and CF_API_TOKEN:
+        cf_url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
+        for cf_model in _AGENT_CF_MODELS:
+            providers.append({
+                "tier": "cloudflare",
+                "url": cf_url,
+                "api_key": CF_API_TOKEN,
+                "model": cf_model,
+            })
+
+    return providers
+
+
+def _extract_agent_usage_tokens(
+    body: object,
+    fallback_prompt_text: str,
+    fallback_completion_text: str,
+) -> tuple[int, int, int]:
+    """Extract (prompt_tokens, completion_tokens, total_tokens) with max(1, len // 4) fallback."""
+    prompt_toks: int | None = None
+    completion_toks: int | None = None
+    total_toks: int | None = None
+    if isinstance(body, dict):
+        usage = body.get("usage")
+        if not isinstance(usage, dict) and isinstance(body.get("result"), dict):
+            usage = body["result"].get("usage")
+        if isinstance(usage, dict):
+            pt = usage.get("prompt_tokens")
+            ct = usage.get("completion_tokens")
+            tt = usage.get("total_tokens")
+            if isinstance(pt, (int, float)) and not isinstance(pt, bool) and pt > 0:
+                prompt_toks = int(pt)
+            if isinstance(ct, (int, float)) and not isinstance(ct, bool) and ct > 0:
+                completion_toks = int(ct)
+            if isinstance(tt, (int, float)) and not isinstance(tt, bool) and tt > 0:
+                total_toks = int(tt)
+
+    if prompt_toks is None:
+        prompt_toks = max(1, len(fallback_prompt_text) // 4)
+    if completion_toks is None:
+        completion_toks = max(1, len(fallback_completion_text) // 4)
+    if total_toks is None or total_toks <= 0:
+        total_toks = prompt_toks + completion_toks
+    return max(1, prompt_toks), max(1, completion_toks), max(1, total_toks)
+
+
 def _call_chat_agent_completion(
     messages: list[dict],
     tools: list[dict] | None,
@@ -3316,26 +3417,33 @@ def _call_chat_agent_completion(
     max_tokens: int,
     meta: dict,
 ) -> dict | None:
-    """Call Cloudflare Workers AI /ai/v1/chat/completions with native OpenAI tools (plus OpenAI-compatible fallback)."""
+    """Call the 3-tier OpenAI-compatible Waterfall (primary -> secondary -> cloudflare) with native tools."""
     started = time.monotonic()
     budget = max(2.0, float(remaining_budget))
     errors: list[str] = []
-    prompt_est = "\n".join(str(m.get("content") or "") for m in messages)
+    prompt_est = "\n".join(
+        str(m.get("content") or "") + (json.dumps(m["tool_calls"], ensure_ascii=False) if m.get("tool_calls") else "")
+        for m in messages
+    )
 
     def _left() -> float:
         return budget - (time.monotonic() - started)
 
-    def _record(provider_name: str, body: dict, completion_repr: str) -> None:
-        pt, ct = _extract_usage_tokens(body, prompt_est, completion_repr)
+    def _record(tier_name: str, model_id: str, body: dict, completion_repr: str) -> None:
+        provider_name = f"{tier_name}:{model_id}"
+        pt, ct, tt = _extract_agent_usage_tokens(body, prompt_est, completion_repr)
         neurons_f = _compute_call_neurons_float(provider_name, pt, ct)
         meta["llm_calls"] = int(meta.get("llm_calls", 0)) + 1
         meta["provider"] = provider_name
+        meta["tier"] = tier_name
+        meta["model"] = model_id
         meta["prompt_tokens"] = int(meta.get("prompt_tokens", 0)) + pt
         meta["completion_tokens"] = int(meta.get("completion_tokens", 0)) + ct
+        meta["total_tokens"] = int(meta.get("total_tokens", 0)) + tt
         meta["neurons_raw"] = float(meta.get("neurons_raw", 0.0)) + neurons_f
         meta["neurons_used"] = int(round(meta["neurons_raw"]))
 
-    def _parse_chat_body(body: object, provider_name: str) -> dict | None:
+    def _parse_chat_body(body: object, tier_name: str, model_id: str) -> dict | None:
         if not isinstance(body, dict):
             return None
         choices = body.get("choices")
@@ -3352,75 +3460,25 @@ def _call_chat_agent_completion(
         if not tcs and not text:
             return None
         comp_repr = text + (json.dumps([t["function"] for t in tcs], ensure_ascii=False) if tcs else "")
-        _record(provider_name, body, comp_repr)
+        _record(tier_name, model_id, body, comp_repr)
         return {"content": text, "tool_calls": tcs}
 
-    # 1. Primary: Cloudflare Workers AI OpenAI-compatible /ai/v1/chat/completions
-    if CF_ACCOUNT_ID and CF_API_TOKEN:
-        cf_url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
-        for cf_model in _AGENT_CF_MODELS:
-            rem = _left()
-            if rem < 2.5:
-                errors.append("cloudflare: deadline reached")
-                break
-            req_timeout = max(2.0, min(_CHAT_AGENT_HTTP_TIMEOUT, rem))
-            payload: dict[str, object] = {
-                "model": cf_model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": 0.2,
-                "frequency_penalty": 0.25,
-            }
-            if tools:
-                payload["tools"] = tools
-                payload["tool_choice"] = "auto"
-            if cf_model == "@cf/openai/gpt-oss-120b":
-                payload["reasoning_effort"] = "low"
-            try:
-                res = requests.post(
-                    cf_url,
-                    headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"},
-                    json=payload,
-                    timeout=req_timeout,
-                )
-                if res.status_code == 200:
-                    parsed = _parse_chat_body(res.json(), f"cloudflare:{cf_model}")
-                    if parsed is not None:
-                        return parsed
-                    errors.append(f"cloudflare {cf_model}: empty message")
-                else:
-                    errors.append(f"cloudflare {cf_model}: HTTP {res.status_code}")
-                    logger.warning("CF chat completions %s failed (%s): %s", cf_model, res.status_code, res.text[:240])
-            except Exception as exc:
-                errors.append(f"cloudflare {cf_model}: {type(exc).__name__}")
-                logger.warning("CF chat completions %s exception: %s", cf_model, exc)
-
-    # 2. Optional OpenAI-compatible fallbacks if Cloudflare is unset or unreachable
-    fallback_endpoints: list[tuple[str, str, str, str]] = []
-    if GROQ_API_KEY:
-        fallback_endpoints.append((
-            "groq:openai/gpt-oss-120b",
-            "https://api.groq.com/openai/v1/chat/completions",
-            GROQ_API_KEY,
-            "openai/gpt-oss-120b",
-        ))
-    if OPENAI_API_KEY:
-        fallback_endpoints.append((
-            "openai:gpt-4o-mini",
-            "https://api.openai.com/v1/chat/completions",
-            OPENAI_API_KEY,
-            "gpt-4o-mini",
-        ))
-
-    for prov_label, ep_url, api_key, model_id in fallback_endpoints:
+    providers = _build_chat_agent_providers()
+    for prov in providers:
+        tier = prov["tier"]
+        ep_url = prov["url"]
+        api_key = prov["api_key"]
+        model_id = prov["model"]
         rem = _left()
         if rem < 2.5:
+            errors.append(f"{tier}:{model_id}: deadline reached")
             break
-        payload = {
+        req_timeout = max(2.0, min(_CHAT_AGENT_HTTP_TIMEOUT, rem))
+        payload: dict[str, object] = {
             "model": model_id,
             "messages": messages,
+            "temperature": 0.2,
             "max_tokens": max_tokens,
-            "temperature": 0.1,
         }
         if tools:
             payload["tools"] = tools
@@ -3430,17 +3488,42 @@ def _call_chat_agent_completion(
                 ep_url,
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                 json=payload,
-                timeout=max(2.5, min(12.0, rem)),
+                timeout=req_timeout,
             )
-            if res.ok:
-                parsed = _parse_chat_body(res.json(), prov_label)
+            if res.status_code == 200:
+                try:
+                    resp_json = res.json()
+                except Exception as exc:
+                    logger.warning(
+                        "[AI Chat] tier=%s model=%s status=invalid_json err=%s",
+                        tier,
+                        model_id,
+                        type(exc).__name__,
+                    )
+                    errors.append(f"{tier}:{model_id}: invalid JSON")
+                    continue
+                parsed = _parse_chat_body(resp_json, tier, model_id)
                 if parsed is not None:
                     return parsed
-                errors.append(f"{prov_label}: empty message")
+                logger.warning("[AI Chat] tier=%s model=%s status=empty_response", tier, model_id)
+                errors.append(f"{tier}:{model_id}: empty response")
             else:
-                errors.append(f"{prov_label}: HTTP {res.status_code}")
+                logger.warning(
+                    "[AI Chat] tier=%s model=%s status=%s body=%s",
+                    tier,
+                    model_id,
+                    res.status_code,
+                    (res.text or "")[:200],
+                )
+                errors.append(f"{tier}:{model_id}: HTTP {res.status_code}")
         except Exception as exc:
-            errors.append(f"{prov_label}: {type(exc).__name__}")
+            logger.warning(
+                "[AI Chat] tier=%s model=%s status=%s",
+                tier,
+                model_id,
+                type(exc).__name__,
+            )
+            errors.append(f"{tier}:{model_id}: {type(exc).__name__}")
 
     meta["error"] = "; ".join(errors)[:300] or "no AI provider responded"
     return None
@@ -3491,10 +3574,14 @@ def _run_ai_chat_loop(
     deadline = time.monotonic() + float(budget)
     meta: dict = {
         "provider": "none",
+        "tier": "none",
+        "model": "none",
+        "rounds": 0,
         "error": "",
         "llm_calls": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
+        "total_tokens": 0,
         "neurons_raw": 0.0,
         "neurons_used": 0,
     }
@@ -3514,11 +3601,7 @@ def _run_ai_chat_loop(
         {"role": "user", "content": initial_context},
     ]
     for turn in history[-4:]:
-        t_role = turn["role"]
-        t_content = turn["content"]
-        if t_role == "assistant":
-            t_content = t_content[:600]
-        messages.append({"role": t_role, "content": t_content})
+        messages.append({"role": turn["role"], "content": str(turn["content"])[:600]})
     messages.append({"role": "user", "content": user_message})
 
     verified_state: dict = {"patch": None, "summary_ar": ""}
@@ -3545,6 +3628,7 @@ def _run_ai_chat_loop(
             if round_idx == 0 and not gathered_tool_results and verified_state["patch"] is None:
                 return None, meta
             break
+        meta["rounds"] = int(meta.get("rounds", 0)) + 1
 
         tool_calls = step["tool_calls"]
         if not tool_calls:
@@ -3609,17 +3693,21 @@ def _run_ai_chat_loop(
             max_tokens=1024,
             meta=meta,
         )
+        if final_step is not None:
+            meta["rounds"] = int(meta.get("rounds", 0)) + 1
         if final_step and final_step["content"]:
             final_reply_text = final_step["content"]
         elif last_interim_text:
             final_reply_text = last_interim_text
+
+    final_reply_text = _clean_assistant_text(final_reply_text)
 
     # Truth-in-UI enforcement: mode='diff' ONLY when propose_edit verified a real patch in this turn
     verified_patch = verified_state.get("patch")
     if isinstance(verified_patch, dict) and verified_patch.get("file") and verified_patch.get("old_code"):
         reply_out = (
             final_reply_text
-            or verified_state.get("summary_ar")
+            or _clean_assistant_text(verified_state.get("summary_ar", ""))
             or f"تم التحقق من التعديل على الملف {verified_patch['file']} وتجهيزه في بطاقة المراجعة لتطبيقه."
         )
         return {
@@ -3686,7 +3774,7 @@ def api_ai_chat():
         return jsonify({"success": False, "error": "Missing or empty message"}), 400
     user_message = raw_msg.strip()[:1500]
 
-    # Clamp history strictly to last 4 messages (max 600 chars for prior assistant messages, 1000 for user)
+    # Clamp history strictly to last 4 messages (max 600 chars each)
     sanitized_history: list[dict[str, str]] = []
     raw_history = data.get("history")
     if isinstance(raw_history, list):
@@ -3697,8 +3785,7 @@ def api_ai_chat():
             content = item.get("content")
             if role not in {"user", "assistant"} or not isinstance(content, str):
                 continue
-            max_len = 600 if role == "assistant" else 1000
-            trimmed = content.strip()[:max_len]
+            trimmed = content.strip()[:600]
             if trimmed:
                 sanitized_history.append({"role": role, "content": trimmed})
 
@@ -3719,14 +3806,17 @@ def api_ai_chat():
             attach_file = ""
 
     bot_key = os.path.basename(folder)
-    started = time.monotonic()
     chat_res: dict | None = None
     meta: dict = {
         "provider": "none",
+        "tier": "none",
+        "model": "none",
+        "rounds": 0,
         "error": "",
         "llm_calls": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
+        "total_tokens": 0,
         "neurons_raw": 0.0,
         "neurons_used": 0,
     }
@@ -3743,21 +3833,22 @@ def api_ai_chat():
         meta["error"] = f"unexpected {type(exc).__name__}: {exc}"[:300]
         logger.exception("[AI_CHAT] unexpected failure for bot=%s", bot_key)
 
-    elapsed = time.monotonic() - started
     if chat_res:
         neurons_used = max(1, int(round(float(meta.get("neurons_raw", meta.get("neurons_used", 0))))))
     else:
         neurons_used = 0
 
+    prompt_tokens = int(meta.get("prompt_tokens", 0))
+    completion_tokens = int(meta.get("completion_tokens", 0))
+    total_tokens = int(meta.get("total_tokens", 0)) or (prompt_tokens + completion_tokens)
+    rounds_used = int(meta.get("rounds", meta.get("llm_calls", 0)))
+
     logger.info(
-        "[AI_CHAT] bot=%s elapsed=%.1fs provider=%s mode=%s llm_calls=%s neurons_used=%d error=%s",
-        bot_key,
-        elapsed,
-        meta.get("provider", "none"),
-        (chat_res or {}).get("mode", "none"),
-        meta.get("llm_calls", 0),
-        neurons_used,
-        meta.get("error") or "-",
+        "[AI Chat] tier=%s model=%s rounds=%d tokens=%d",
+        meta.get("tier", "none"),
+        meta.get("model", "none"),
+        rounds_used,
+        total_tokens,
     )
 
     if chat_res:
@@ -3767,6 +3858,11 @@ def api_ai_chat():
             "mode": chat_res["mode"],
             "patch": chat_res["patch"],
             "neurons_used": neurons_used,
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+            },
         }), 200
 
     fallback_reply = (
@@ -3780,6 +3876,11 @@ def api_ai_chat():
         "mode": "chat",
         "patch": None,
         "neurons_used": 0,
+        "usage": {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        },
     }), 200
 
 
