@@ -2504,9 +2504,9 @@ def _strip_emojis(text: str) -> str:
 # ==============================================================================
 _CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]  # used by _ai_diagnose_crash_ar
 _AGENT_CF_MODELS = ("@cf/openai/gpt-oss-120b", "@cf/qwen/qwen3-30b-a3b-fp8")
-MAX_TOOL_ROUNDS = 3
-_CHAT_AGENT_DEADLINE_SECONDS = 8.5
-_CHAT_AGENT_HTTP_TIMEOUT = 6.0
+MAX_TOOL_ROUNDS = 4
+_CHAT_AGENT_DEADLINE_SECONDS = 45.0
+_CHAT_AGENT_HTTP_TIMEOUT = 25.0
 _AGENT_MAX_FILE_BYTES = 3 * 1024 * 1024  # 3 MB cap per workspace file
 _AGENT_READ_MAX_LINES = 120              # hard cap per read_lines call
 _AGENT_SEARCH_MAX_HITS = 25              # max matches returned by search_code
@@ -3523,30 +3523,33 @@ def _run_ai_chat_loop(
 
     verified_state: dict = {"patch": None, "summary_ar": ""}
     final_reply_text = ""
+    last_interim_text = ""
+    gathered_tool_results = False
+    made_final_synthesis = False
 
-    for round_idx in range(MAX_TOOL_ROUNDS + 1):
+    for round_idx in range(MAX_TOOL_ROUNDS):
         rem = time_left()
         if rem < 2.8:
             meta["error"] = f"deadline reached at round {round_idx}"
             break
 
-        allow_tools = round_idx < MAX_TOOL_ROUNDS
         step = _call_chat_agent_completion(
             messages=messages,
-            tools=_CHAT_AGENT_TOOLS if allow_tools else None,
+            tools=_CHAT_AGENT_TOOLS,
             remaining_budget=rem,
             round_idx=round_idx,
             max_tokens=1024,
             meta=meta,
         )
         if step is None:
-            if round_idx == 0 and verified_state["patch"] is None:
+            if round_idx == 0 and not gathered_tool_results and verified_state["patch"] is None:
                 return None, meta
             break
 
-        tool_calls = step["tool_calls"] if allow_tools else []
+        tool_calls = step["tool_calls"]
         if not tool_calls:
             final_reply_text = step["content"]
+            made_final_synthesis = True
             break
 
         capped_calls = tool_calls[:6]
@@ -3584,8 +3587,32 @@ def _run_ai_chat_loop(
                 "content": res_str,
             })
 
+        gathered_tool_results = True
         if step["content"]:
-            final_reply_text = step["content"]
+            last_interim_text = step["content"]
+
+    # If MAX_TOOL_ROUNDS or deadline hit after gathering tool results, make one final call with tools omitted
+    if not made_final_synthesis and gathered_tool_results:
+        final_messages = list(messages)
+        final_messages.append({
+            "role": "user",
+            "content": (
+                "Investigation complete (no more tool calls allowed). Answer the user immediately in clear Arabic "
+                "(no emojis) based strictly on the files and line contents you already read above."
+            ),
+        })
+        final_step = _call_chat_agent_completion(
+            messages=final_messages,
+            tools=None,
+            remaining_budget=max(15.0, time_left()),
+            round_idx=MAX_TOOL_ROUNDS,
+            max_tokens=1024,
+            meta=meta,
+        )
+        if final_step and final_step["content"]:
+            final_reply_text = final_step["content"]
+        elif last_interim_text:
+            final_reply_text = last_interim_text
 
     # Truth-in-UI enforcement: mode='diff' ONLY when propose_edit verified a real patch in this turn
     verified_patch = verified_state.get("patch")
