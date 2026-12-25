@@ -2529,16 +2529,16 @@ def _strip_emojis(text: str) -> str:
 _CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]  # used by _ai_diagnose_crash_ar
 _AGENT_CF_MODELS = ("@cf/qwen/qwen3-30b-a3b-fp8",)
 MAX_TOOL_ROUNDS = 3
-_CHAT_AGENT_DEADLINE_SECONDS = 45.0
-_CHAT_AGENT_HTTP_TIMEOUT = 25.0
+_CHAT_AGENT_DEADLINE_SECONDS = 35.0
+_CHAT_AGENT_HTTP_TIMEOUT = 15.0
 _AGENT_MAX_FILE_BYTES = 3 * 1024 * 1024  # 3 MB cap per workspace file
 _AGENT_READ_MAX_LINES = 60               # hard cap per read_lines call
 _AGENT_SEARCH_MAX_HITS = 12              # max matches returned by search_code
 _AGENT_SEARCH_SNIPPET_CHARS = 100        # max snippet length per search_code match
 _AGENT_TREE_MAX_ENTRIES = 30             # max file tree entries in initial context
-_AGENT_MAX_TOKENS = 750                  # max completion tokens per agent call
+_AGENT_MAX_TOKENS = 2048                 # max completion tokens per agent call (leaves headroom for reasoning)
 _AGENT_TOOL_RESULT_MAX_CHARS = 3500      # max chars per tool response appended to messages
-_PROVIDER_COOLDOWN_SECONDS = 600.0       # 10-minute cooldown after HTTP 429 or 402
+_PROVIDER_COOLDOWN_SECONDS = 300.0       # 5-minute cooldown after HTTP 429/402/400/404 or timeout
 _PROVIDER_COOLDOWN_UNTIL: dict[tuple[str, str], float] = {}
 _PROVIDER_COOLDOWN_LOCK = threading.Lock()
 _AGENT_EXCLUDED_DIRS = frozenset({
@@ -3607,15 +3607,35 @@ def _call_chat_agent_completion(
     max_tokens: int,
     meta: dict,
     require_vision: bool = False,
+    turn_state: dict | None = None,
 ) -> dict | None:
     """Call the 3-tier OpenAI-compatible Waterfall (primary -> secondary -> cloudflare) with native tools."""
     started = time.monotonic()
     budget = max(2.0, float(remaining_budget))
     errors: list[str] = []
     prompt_est, image_count = _extract_message_text_and_image_count(messages)
+    failed_models: set[tuple[str, str]] = (
+        turn_state.setdefault("failed", set()) if isinstance(turn_state, dict) else set()
+    )
+    sticky_key: tuple[str, str] | None = (
+        turn_state.get("sticky") if isinstance(turn_state, dict) else None
+    )
 
     def _left() -> float:
         return budget - (time.monotonic() - started)
+
+    def _mark_failed(key: tuple[str, str]) -> None:
+        failed_models.add(key)
+        if isinstance(turn_state, dict) and turn_state.get("sticky") == key:
+            turn_state["sticky"] = None
+
+    def _mark_sticky(key: tuple[str, str]) -> None:
+        if isinstance(turn_state, dict):
+            turn_state["sticky"] = key
+
+    def _set_cooldown(key: tuple[str, str]) -> None:
+        with _PROVIDER_COOLDOWN_LOCK:
+            _PROVIDER_COOLDOWN_UNTIL[key] = time.time() + _PROVIDER_COOLDOWN_SECONDS
 
     def _record(tier_name: str, model_id: str, body: dict, completion_repr: str) -> None:
         provider_name = f"{tier_name}:{model_id}"
@@ -3658,6 +3678,19 @@ def _call_chat_agent_completion(
             meta["error"] = "no vision-capable models configured"
             logger.warning("[AI Chat] vision request skipped: no vision-capable models configured")
             return None
+
+    if failed_models:
+        providers = [p for p in providers if (p["url"], p["model"]) not in failed_models]
+        if not providers:
+            meta["error"] = "all candidate models already failed in this turn"
+            return None
+
+    if sticky_key is not None:
+        sticky_matches = [p for p in providers if (p["url"], p["model"]) == sticky_key]
+        if sticky_matches:
+            providers = sticky_matches + [p for p in providers if (p["url"], p["model"]) != sticky_key]
+
+    req_timeout_exc = getattr(getattr(requests, "exceptions", None), "Timeout", None)
 
     for prov in providers:
         tier = prov["tier"]
@@ -3706,30 +3739,40 @@ def _call_chat_agent_completion(
                 try:
                     resp_json = res.json()
                 except Exception as exc:
+                    _mark_failed(cooldown_key)
                     logger.warning(
-                        "[AI Chat] tier=%s model=%s status=invalid_json err=%s",
+                        "[AI Chat] tier=%s model=%s status=invalid_json err=%s body=%s",
                         tier,
                         model_id,
                         type(exc).__name__,
+                        (res.text or "")[:200],
                     )
                     errors.append(f"{tier}:{model_id}: invalid JSON")
                     continue
                 parsed = _parse_chat_body(resp_json, tier, model_id)
                 if parsed is not None:
+                    _mark_sticky(cooldown_key)
                     return parsed
-                logger.warning("[AI Chat] tier=%s model=%s status=empty_response", tier, model_id)
+                _mark_failed(cooldown_key)
+                logger.warning(
+                    "[AI Chat] tier=%s model=%s status=empty_response body=%s",
+                    tier,
+                    model_id,
+                    (res.text or "")[:200],
+                )
                 errors.append(f"{tier}:{model_id}: empty response")
             else:
-                if res.status_code in (429, 402):
-                    with _PROVIDER_COOLDOWN_LOCK:
-                        _PROVIDER_COOLDOWN_UNTIL[cooldown_key] = time.time() + _PROVIDER_COOLDOWN_SECONDS
+                _mark_failed(cooldown_key)
+                body_snippet = (res.text or "")[:200]
+                if res.status_code in (429, 402, 400, 404):
+                    _set_cooldown(cooldown_key)
                     logger.warning(
                         "[AI Chat] tier=%s model=%s status=%s cooldown=%ds body=%s",
                         tier,
                         model_id,
                         res.status_code,
                         int(_PROVIDER_COOLDOWN_SECONDS),
-                        (res.text or "")[:200],
+                        body_snippet,
                     )
                 else:
                     logger.warning(
@@ -3737,16 +3780,35 @@ def _call_chat_agent_completion(
                         tier,
                         model_id,
                         res.status_code,
-                        (res.text or "")[:200],
+                        body_snippet,
                     )
                 errors.append(f"{tier}:{model_id}: HTTP {res.status_code}")
         except Exception as exc:
-            logger.warning(
-                "[AI Chat] tier=%s model=%s status=%s",
-                tier,
-                model_id,
-                type(exc).__name__,
+            _mark_failed(cooldown_key)
+            is_timeout = (
+                isinstance(exc, TimeoutError)
+                or (isinstance(req_timeout_exc, type) and isinstance(exc, req_timeout_exc))
+                or "timeout" in type(exc).__name__.lower()
             )
+            err_snippet = str(exc)[:200]
+            if is_timeout:
+                _set_cooldown(cooldown_key)
+                logger.warning(
+                    "[AI Chat] tier=%s model=%s status=%s cooldown=%ds err=%s",
+                    tier,
+                    model_id,
+                    type(exc).__name__,
+                    int(_PROVIDER_COOLDOWN_SECONDS),
+                    err_snippet,
+                )
+            else:
+                logger.warning(
+                    "[AI Chat] tier=%s model=%s status=%s err=%s",
+                    tier,
+                    model_id,
+                    type(exc).__name__,
+                    err_snippet,
+                )
             errors.append(f"{tier}:{model_id}: {type(exc).__name__}")
 
     meta["error"] = "; ".join(errors)[:300] or "no AI provider responded"
@@ -3852,6 +3914,7 @@ def _run_ai_chat_loop(
         messages.append({"role": "user", "content": user_turn_text})
 
     verified_state: dict = {"patch": None, "summary_ar": ""}
+    turn_state: dict = {"failed": set(), "sticky": None}
     final_reply_text = ""
     last_interim_text = ""
     gathered_tool_results = False
@@ -3871,6 +3934,7 @@ def _run_ai_chat_loop(
             max_tokens=_AGENT_MAX_TOKENS,
             meta=meta,
             require_vision=has_images,
+            turn_state=turn_state,
         )
         if step is None:
             if round_idx == 0 and not gathered_tool_results and verified_state["patch"] is None:
@@ -3942,11 +4006,12 @@ def _run_ai_chat_loop(
         final_step = _call_chat_agent_completion(
             messages=final_messages,
             tools=None,
-            remaining_budget=max(15.0, time_left()),
+            remaining_budget=min(_CHAT_AGENT_HTTP_TIMEOUT, max(6.0, time_left())),
             round_idx=MAX_TOOL_ROUNDS,
             max_tokens=_AGENT_MAX_TOKENS,
             meta=meta,
             require_vision=has_images,
+            turn_state=turn_state,
         )
         if final_step is not None:
             meta["rounds"] = int(meta.get("rounds", 0)) + 1
