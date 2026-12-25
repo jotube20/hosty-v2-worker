@@ -2519,12 +2519,19 @@ def _strip_emojis(text: str) -> str:
 # ==============================================================================
 _CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]  # used by _ai_diagnose_crash_ar
 _AGENT_CF_MODELS = ("@cf/qwen/qwen3-30b-a3b-fp8",)
-MAX_TOOL_ROUNDS = 4
+MAX_TOOL_ROUNDS = 3
 _CHAT_AGENT_DEADLINE_SECONDS = 45.0
 _CHAT_AGENT_HTTP_TIMEOUT = 25.0
 _AGENT_MAX_FILE_BYTES = 3 * 1024 * 1024  # 3 MB cap per workspace file
-_AGENT_READ_MAX_LINES = 120              # hard cap per read_lines call
-_AGENT_SEARCH_MAX_HITS = 25              # max matches returned by search_code
+_AGENT_READ_MAX_LINES = 60               # hard cap per read_lines call
+_AGENT_SEARCH_MAX_HITS = 12              # max matches returned by search_code
+_AGENT_SEARCH_SNIPPET_CHARS = 100        # max snippet length per search_code match
+_AGENT_TREE_MAX_ENTRIES = 30             # max file tree entries in initial context
+_AGENT_MAX_TOKENS = 750                  # max completion tokens per agent call
+_AGENT_TOOL_RESULT_MAX_CHARS = 3500      # max chars per tool response appended to messages
+_PROVIDER_COOLDOWN_SECONDS = 600.0       # 10-minute cooldown after HTTP 429 or 402
+_PROVIDER_COOLDOWN_UNTIL: dict[tuple[str, str], float] = {}
+_PROVIDER_COOLDOWN_LOCK = threading.Lock()
 _AGENT_EXCLUDED_DIRS = frozenset({
     "node_modules",
     ".hosty_libs",
@@ -2723,7 +2730,7 @@ def _tool_search_code(folder: str, query: object, file_glob: object = "") -> str
             with open(fp, "r", encoding="utf-8", errors="replace") as tf:
                 for line_no, raw_line in enumerate(tf, 1):
                     if needle in raw_line.lower():
-                        snippet = _redact_secrets_text(raw_line.strip())[:160]
+                        snippet = _redact_secrets_text(raw_line.strip())[:_AGENT_SEARCH_SNIPPET_CHARS]
                         hits.append(f"{rel}:{line_no}: {snippet}")
                         if len(hits) >= _AGENT_SEARCH_MAX_HITS:
                             return "\n".join(hits)
@@ -2736,7 +2743,7 @@ def _tool_search_code(folder: str, query: object, file_glob: object = "") -> str
     return "\n".join(hits)
 
 
-def _tool_read_lines(folder: str, path: object, start_line: object = 1, end_line: object = 120) -> str:
+def _tool_read_lines(folder: str, path: object, start_line: object = 1, end_line: object = _AGENT_READ_MAX_LINES) -> str:
     cleaned = _normalize_rel_agent_path(path)
     if not cleaned:
         return "Error: path is required."
@@ -3018,7 +3025,7 @@ _CHAT_AGENT_TOOLS: list[dict[str, object]] = [
         "type": "function",
         "function": {
             "name": "search_code",
-            "description": "Case-insensitive literal substring search across workspace text files (returns up to 25 'path:line: snippet' matches).",
+            "description": "Case-insensitive literal substring search across workspace text files (returns up to 12 'path:line: snippet' matches).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3039,7 +3046,7 @@ _CHAT_AGENT_TOOLS: list[dict[str, object]] = [
         "type": "function",
         "function": {
             "name": "read_lines",
-            "description": "Read numbered lines from a workspace text file (hard-capped at 120 lines per call).",
+            "description": "Read numbered lines from a workspace text file (hard-capped at 60 lines per call).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3053,7 +3060,7 @@ _CHAT_AGENT_TOOLS: list[dict[str, object]] = [
                     },
                     "end_line": {
                         "type": "integer",
-                        "description": "1-based end line number (inclusive, max 120 lines per call).",
+                        "description": "1-based end line number (inclusive, max 60 lines per call).",
                     },
                 },
                 "required": ["path", "start_line", "end_line"],
@@ -3165,9 +3172,16 @@ def _build_lightweight_chat_context(
     if is_safe_path(folder, ".env") and os.path.isfile(env_path) and not os.path.islink(env_path):
         env_file_keys = _extract_env_key_names(env_path)
 
-    # Compact file tree with file sizes (max 45 entries)
-    tree_entries: list[str] = []
-    total_files = 0
+    # Compact file tree with file sizes (max 30 entries, prioritizing entry/config/root files)
+    main_entry = (detect_main_file(folder) or "").replace("\\", "/").lower()
+    _entry_names = {"index.js", "main.js", "bot.js", "app.js", "index.mjs", "main.py", "bot.py", "app.py"}
+    _config_names = {
+        "package.json", "requirements.txt", "pyproject.toml", "config.json", "settings.json",
+        "tsconfig.json", "dockerfile",
+    }
+    _config_exts = (".json", ".toml", ".yaml", ".yml", ".ini", ".cfg")
+
+    all_safe_files: list[tuple[str, str]] = []
     for root, dirs, files in os.walk(folder, followlinks=False):
         dirs[:] = [
             d
@@ -3181,17 +3195,40 @@ def _build_lightweight_chat_context(
             rel = os.path.relpath(fp, folder).replace("\\", "/")
             if rel == "bot_log.txt" or _is_protected_agent_file(rel) or not is_safe_path(folder, rel):
                 continue
-            total_files += 1
-            if len(tree_entries) < 45:
-                try:
-                    sz = _format_compact_bytes(os.path.getsize(fp))
-                except OSError:
-                    sz = "?"
-                tree_entries.append(f"- {rel} ({sz})")
+            all_safe_files.append((rel, fp))
+
+    def _tree_sort_key(item: tuple[str, str]) -> tuple[int, int, str]:
+        rel_p = item[0]
+        rel_low = rel_p.lower()
+        base_low = os.path.basename(rel_low)
+        depth = rel_p.count("/")
+        if main_entry and rel_low == main_entry:
+            return (0, 0, rel_low)
+        if depth == 0 and base_low in _entry_names:
+            return (0, 1, rel_low)
+        if base_low in _AGENT_LOCKFILES:
+            return (4, depth, rel_low)
+        if depth == 0 and (base_low in _config_names or base_low.endswith(_config_exts)):
+            return (1, 0, rel_low)
+        if base_low in {"config.json", "settings.json"}:
+            return (1, depth, rel_low)
+        if depth == 0:
+            return (2, 0, rel_low)
+        return (3, depth, rel_low)
+
+    all_safe_files.sort(key=_tree_sort_key)
+    total_files = len(all_safe_files)
+    tree_entries: list[str] = []
+    for rel, fp in all_safe_files[:_AGENT_TREE_MAX_ENTRIES]:
+        try:
+            sz = _format_compact_bytes(os.path.getsize(fp))
+        except OSError:
+            sz = "?"
+        tree_entries.append(f"- {rel} ({sz})")
 
     tree_block = "\n".join(tree_entries) if tree_entries else "(empty workspace)"
-    if total_files > 45:
-        tree_block += f"\n... (+{total_files - 45} more files; call list_files to inspect)"
+    if total_files > _AGENT_TREE_MAX_ENTRIES:
+        tree_block += f"\n... (+{total_files - _AGENT_TREE_MAX_ENTRIES} more files; call list_files to inspect)"
 
     runtime_lines = [
         "WORKSPACE SUMMARY:",
@@ -3469,6 +3506,23 @@ def _call_chat_agent_completion(
         ep_url = prov["url"]
         api_key = prov["api_key"]
         model_id = prov["model"]
+        cooldown_key = (ep_url, model_id)
+        now = time.time()
+        with _PROVIDER_COOLDOWN_LOCK:
+            cooldown_until = _PROVIDER_COOLDOWN_UNTIL.get(cooldown_key, 0.0)
+            if cooldown_until > now:
+                rem_cd = int(cooldown_until - now)
+                logger.info(
+                    "[AI Chat] tier=%s model=%s status=cooldown_skip remaining=%ds",
+                    tier,
+                    model_id,
+                    rem_cd,
+                )
+                errors.append(f"{tier}:{model_id}: cooldown ({rem_cd}s)")
+                continue
+            if cooldown_key in _PROVIDER_COOLDOWN_UNTIL:
+                del _PROVIDER_COOLDOWN_UNTIL[cooldown_key]
+
         rem = _left()
         if rem < 2.5:
             errors.append(f"{tier}:{model_id}: deadline reached")
@@ -3508,13 +3562,25 @@ def _call_chat_agent_completion(
                 logger.warning("[AI Chat] tier=%s model=%s status=empty_response", tier, model_id)
                 errors.append(f"{tier}:{model_id}: empty response")
             else:
-                logger.warning(
-                    "[AI Chat] tier=%s model=%s status=%s body=%s",
-                    tier,
-                    model_id,
-                    res.status_code,
-                    (res.text or "")[:200],
-                )
+                if res.status_code in (429, 402):
+                    with _PROVIDER_COOLDOWN_LOCK:
+                        _PROVIDER_COOLDOWN_UNTIL[cooldown_key] = time.time() + _PROVIDER_COOLDOWN_SECONDS
+                    logger.warning(
+                        "[AI Chat] tier=%s model=%s status=%s cooldown=%ds body=%s",
+                        tier,
+                        model_id,
+                        res.status_code,
+                        int(_PROVIDER_COOLDOWN_SECONDS),
+                        (res.text or "")[:200],
+                    )
+                else:
+                    logger.warning(
+                        "[AI Chat] tier=%s model=%s status=%s body=%s",
+                        tier,
+                        model_id,
+                        res.status_code,
+                        (res.text or "")[:200],
+                    )
                 errors.append(f"{tier}:{model_id}: HTTP {res.status_code}")
         except Exception as exc:
             logger.warning(
@@ -3557,7 +3623,7 @@ def _execute_single_agent_tool(folder: str, verified_state: dict, tc: dict) -> s
             out = f"Error: unknown tool '{fn_name}'. Available tools: list_files, search_code, read_lines, propose_edit."
     except Exception as exc:
         out = f"Error executing {fn_name}: {exc}"
-    return _redact_secrets_text(str(out))[:6000]
+    return _redact_secrets_text(str(out))[:_AGENT_TOOL_RESULT_MAX_CHARS]
 
 
 def _run_ai_chat_loop(
@@ -3621,7 +3687,7 @@ def _run_ai_chat_loop(
             tools=_CHAT_AGENT_TOOLS,
             remaining_budget=rem,
             round_idx=round_idx,
-            max_tokens=1024,
+            max_tokens=_AGENT_MAX_TOKENS,
             meta=meta,
         )
         if step is None:
@@ -3668,7 +3734,7 @@ def _run_ai_chat_loop(
                 "role": "tool",
                 "tool_call_id": tc["id"],
                 "name": tc["function"]["name"],
-                "content": res_str,
+                "content": res_str[:_AGENT_TOOL_RESULT_MAX_CHARS],
             })
 
         gathered_tool_results = True
@@ -3690,7 +3756,7 @@ def _run_ai_chat_loop(
             tools=None,
             remaining_budget=max(15.0, time_left()),
             round_idx=MAX_TOOL_ROUNDS,
-            max_tokens=1024,
+            max_tokens=_AGENT_MAX_TOKENS,
             meta=meta,
         )
         if final_step is not None:
