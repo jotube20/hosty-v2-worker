@@ -2508,15 +2508,15 @@ _FIX_PHRASES_AR = (
     r"جهّ?ز لي (?:ال)?[إا]صلاح|[إا]صلاح (?:ال)?(?:كود|خطأ|مشكل)|عدّ?ل (?:ال)?كود|تعديل (?:ال)?كود|غيّ?ر (?:ال)?كود"
 )
 _FIX_VERBS_AR = (
-    r"(?:اضف|أضف|ضيف|اضيف|أضيف|عدّ?ل|اعدل|أعدل|صلّ?ح|[إأا]صلح|بدّ?ل|ابدل|أبدل|غيّر|اغيّ?ر|أغيّ?ر|"
-    r"حط|احط|أحط|خلّ?ي|شيل|احذف|امسح|ازل|أزل)"
+    r"(?:اضف|أضف|ضيف|اضيف|أضيف|عدّ?ل|اعدل|أعدل|صلّ?ح|[إأا]صلح|بدّ?ل|ابدل|أبدل|غيّر|غير(?=(?:ها|هم|هن|ه|لي|ني)(?!\w))|اغيّ?ر|أغيّ?ر|"
+    r"حط|احط|أحط|خلّ?ي|شيل|احذف|امسح|ازل|أزل)(?:ها|هم|هن|ه|لي|ني)?"
 )
 _EXPLICIT_FIX_RE = re.compile(
     rf"(?:{_FIX_PHRASES_AR})|(?<!\w)(?:{_FIX_VERBS_AR})(?!\w)|\b(?:fix|patch|edit|add|change|replace|remove|update|modify)\b",
     re.IGNORECASE,
 )
 _STALLING_REPLY_RE = re.compile(
-    r"(سأقوم بقراءة|سأقرأ الكود|سأفحص الكود|سأقوم بفحص|سأبحث في|جاري قراءة|دعني أقرأ|سأتحقق من الملف)",
+    r"(سأقوم بقراءة|سأقرأ الكود|سأفحص الكود|سأقوم بفحص|سأبحث في|جاري قراءة|دعني أقرأ|سأتحقق من الملف|سأقوم بتعديل|سأعدل|جاري فحص)",
     re.IGNORECASE,
 )
 _FALSE_EDIT_CLAIM_RE = re.compile(
@@ -2524,6 +2524,7 @@ _FALSE_EDIT_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 _CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]
+_CHAT_PATCH_CF_MODELS = ["@cf/zai-org/glm-4.7-flash", "@cf/qwen/qwen3-30b-a3b-fp8"]
 _CHAT_TOTAL_BUDGET_SECONDS = 32.0
 _CHAT_CF_TIMEOUT = 12.0
 _CHAT_FALLBACK_TIMEOUT = 10.0
@@ -3145,7 +3146,8 @@ def _build_ai_chat_system_prompt() -> str:
         "   - استخدم mode='choice' فقط عندما يسأل المستخدم عن مشكلة أو خطأ دون أن يحدد هل يريد شرحاً أم تعديلاً للكود: اشرح السبب ثم اسأله ماذا يفضل.\n"
         "   - في mode='diff': old_code نص خام مطابق حرفياً لما في الملف (بدون أرقام الأسطر) ومحدد بما يكفي ليكون فريداً، مع focus_line، وnew_code هو الكود المصحح فقط.\n"
         "   - للشرح والأسئلة العامة عن البوت والإرشاد خطوة بخطوة: mode='chat' و patch=null.\n"
-        "6. الأمان: ممنوع قراءة أو تعديل ملفات .env أو أي ملفات أسرار أو كشف قيم التوكنات. اذكر أسماء المتغيرات فقط.\n\n"
+        "6. الأمان: ممنوع قراءة أو تعديل ملفات .env أو أي ملفات أسرار أو كشف قيم التوكنات. اذكر أسماء المتغيرات فقط.\n"
+        "7. التشخيص الجذري أولاً: إذا فحصت كود القراءة أو العرض (مثل أمر عرض القائمة أو db.get) ووجدته سليماً بالفعل، ممنوع وضع ترقيع سطحي (مثل || []). ابحث فوراً بـ search_in_files عن مكان الكتابة والحفظ أو الأمر المرتبط (مثل db.set أو db.push أو المفتاح المشترك أو أمر الإضافة) واقرأه بـ read_file لتصل لجذر المشكلة الحقيقي وتصلحه من الأصل.\n\n"
         "RESPONSE PROTOCOL (Return STRICT JSON ONLY, matching one of):\n"
         '- Read file lines (max 200): {"action": "inspect", "op": "read_file", "path": "relative/path", "start_line": 1, "end_line": 120}\n'
         '- Search project text: {"action": "inspect", "op": "search_in_files", "query": "keyword_id_command_or_phrase"}\n'
@@ -3174,6 +3176,7 @@ def _run_ai_chat_loop(
         "neurons_raw": 0.0,
         "neurons_used": 0,
     }
+    active_cf_models = _CHAT_CF_MODELS
 
     def time_left() -> float:
         return deadline - time.monotonic()
@@ -3185,7 +3188,7 @@ def _run_ai_chat_loop(
             remaining_budget=max(3.0, time_left()),
             messages=msgs,
             max_completion_tokens=cap,
-            cf_models=_CHAT_CF_MODELS,
+            cf_models=active_cf_models,
             allow_plain_text_fallback=plain,
             cf_timeout_cap=_CHAT_CF_TIMEOUT,
             fallback_timeout_cap=_CHAT_FALLBACK_TIMEOUT,
@@ -3296,6 +3299,7 @@ def _run_ai_chat_loop(
 
     explicit_fix = bool(_EXPLICIT_FIX_RE.search(user_message))
     want_patch = explicit_fix or bool(_PATCH_INTENT_RE.search(user_message))
+    active_cf_models = _CHAT_PATCH_CF_MODELS if want_patch else _CHAT_CF_MODELS
 
     # d) Local pre-search for line refs / files / errors / symbols (_presearch_chat_context scans 4500-char bot_log.txt locally)
     presearch_windows = _presearch_chat_context(
@@ -3319,7 +3323,7 @@ def _run_ai_chat_loop(
 
     tok_cap = 2400 if want_patch else 1400
     inspect_count = 0
-    max_inspections = 2
+    max_inspections = 3 if want_patch else 2
     final_response: dict | None = None
     inspect_on_last_turn = False
 
@@ -3353,8 +3357,9 @@ def _run_ai_chat_loop(
                     tool_out = f"Unknown op '{op}'. Use read_file or search_in_files, or return action='final'."
                 remaining_insp = max_inspections - inspect_count
                 next_step_note = (
-                    f"You have {remaining_insp} inspection remaining: if you need exact lines from a matched file/line, "
-                    "call action='inspect' with op='read_file' (narrow start_line..end_line), otherwise return action='final' plain JSON now."
+                    f"You have {remaining_insp} inspection{'s' if remaining_insp != 1 else ''} remaining: if you need exact lines from a matched file/line "
+                    "or need to trace the write/save root cause, call action='inspect' with op='read_file' (narrow start_line..end_line) or op='search_in_files', "
+                    "otherwise return action='final' plain JSON now."
                     if remaining_insp > 0
                     else (
                         "No more inspections are allowed. Return action='final' plain JSON now "
