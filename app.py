@@ -3,6 +3,7 @@ import re
 import sys
 import hmac
 import json
+import base64
 import time
 import shutil
 import hashlib
@@ -46,6 +47,14 @@ AI_SECONDARY_KEY = os.getenv("AI_SECONDARY_KEY", "").strip()
 AI_SECONDARY_MODELS = os.getenv("AI_SECONDARY_MODELS", "").strip()
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip()
 CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
+try:
+    AI_DAILY_TOKEN_LIMIT = int((os.getenv("AI_DAILY_TOKEN_LIMIT", "50000") or "50000").strip())
+except ValueError:
+    AI_DAILY_TOKEN_LIMIT = 50000
+try:
+    AI_DAILY_IMAGE_LIMIT = int((os.getenv("AI_DAILY_IMAGE_LIMIT", "10") or "10").strip())
+except ValueError:
+    AI_DAILY_IMAGE_LIMIT = 10
 ALLOW_AUTO_INSTALL = os.getenv("ALLOW_AUTO_INSTALL", "false").lower() == "true"
 ENABLE_DISCORD_PROXY = os.getenv("ENABLE_DISCORD_PROXY", "false").lower() == "true"
 PROXY_HOST = os.getenv("PROXY_HOST", "proxy.hosty.qzz.io")
@@ -2544,6 +2553,123 @@ _AGENT_LOCKFILES = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml"
 _CHAT_HONEST_TIMEOUT_REPLY = (
     "انتهى الوقت المخصص لتحليل الملفات في هذه الجولة. حدد اسم الملف أو السؤال بشكل أدق وأعد المحاولة."
 )
+_MAX_CHAT_IMAGES = 3
+_MAX_CHAT_IMAGE_BYTES = 800 * 1024  # 800 KB decoded max per image
+_VISION_IMAGE_TOKEN_ESTIMATE = 1500
+_VISION_FALLBACK_REPLY = (
+    "تحليل الصور متوقف مؤقتاً بسبب الضغط، من فضلك انسخ نص الخطأ وابعته هنا وهحلهولك فوراً."
+)
+_VISION_DEFAULT_PROMPT = "حلّل صورة الخطأ المرفقة وساعدني في إصلاحه."
+_VISION_DATA_URL_RE = re.compile(
+    r"^data:image/(jpeg|jpg|png|webp|gif);base64,(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_VISION_MODEL_EXACT = frozenset({
+    "deepseek/deepseek-v4.1-flash-1214:free",
+    "anthropic/claude-haiku-5.5",
+    "vaaya/free",
+    "deepseek/deepseek-v4-flash:free",
+})
+_VISION_MODEL_SUBSTRINGS = ("deepseek-v4", "claude", "gemma-4", "vaaya/free")
+_TEXT_ONLY_MODEL_SUBSTRINGS = ("gpt-oss-120b", "gpt-oss-20b", "qwen3-30b-a3b-fp8")
+_ERROR_MENTION_RE = re.compile(
+    r"(ايرور|إيرور|خطأ|وقع|فصل|كراش|انهار|مشكلة|مش شغال|بايظ|\berror\b|\bcrash\b|\btraceback\b|\bexception\b)",
+    re.IGNORECASE,
+)
+
+
+def _validate_chat_images(raw_images: object) -> tuple[list[str], str | None]:
+    """Validate up to 3 base64 image data URLs (<= 800 KB decoded each)."""
+    if raw_images is None:
+        return [], None
+    if not isinstance(raw_images, list):
+        return [], "images must be an array of base64 data URLs"
+    if len(raw_images) > _MAX_CHAT_IMAGES:
+        return [], f"Too many images: maximum is {_MAX_CHAT_IMAGES} per request"
+
+    validated: list[str] = []
+    for idx, item in enumerate(raw_images):
+        if not isinstance(item, str) or not item.strip():
+            return [], f"images[{idx}] must be a non-empty base64 image data URL"
+        url = item.strip()
+        m = _VISION_DATA_URL_RE.match(url)
+        if not m:
+            return [], f"images[{idx}] must be a valid data:image/(jpeg|jpg|png|webp|gif);base64,... URL"
+        mime_sub = m.group(1).lower()
+        b64_payload = re.sub(r"\s+", "", m.group(2))
+        if not b64_payload:
+            return [], f"images[{idx}] has empty base64 data"
+        # Fast pre-check before decoding huge payloads
+        if len(b64_payload) > int(_MAX_CHAT_IMAGE_BYTES * 4 / 3) + 16:
+            return [], f"images[{idx}] exceeds the 800KB maximum size"
+        try:
+            decoded = base64.b64decode(b64_payload, validate=True)
+        except Exception:
+            return [], f"images[{idx}] contains invalid base64 data"
+        if not decoded:
+            return [], f"images[{idx}] decoded to empty data"
+        if len(decoded) > _MAX_CHAT_IMAGE_BYTES:
+            return [], f"images[{idx}] exceeds the 800KB maximum size"
+        validated.append(f"data:image/{mime_sub};base64,{b64_payload}")
+    return validated, None
+
+
+def _is_vision_capable_model(tier: str, model_id: str) -> bool:
+    """Allow only vision-capable models when images are attached; skip text-only/CF qwen3 models."""
+    if tier == "cloudflare":
+        return False
+    mid = (model_id or "").strip().lower()
+    if not mid or any(bad in mid for bad in _TEXT_ONLY_MODEL_SUBSTRINGS):
+        return False
+    if mid in _VISION_MODEL_EXACT:
+        return True
+    return any(tok in mid for tok in _VISION_MODEL_SUBSTRINGS)
+
+
+def _sanitize_history_content(raw_content: object) -> str:
+    """Keep chat history strictly text-only by replacing base64 images with lightweight markers."""
+    if isinstance(raw_content, list):
+        text_parts: list[str] = []
+        img_count = 0
+        for part in raw_content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "text" and isinstance(part.get("text"), str):
+                text_parts.append(part["text"].strip())
+            elif ptype == "image_url":
+                img_count += 1
+        combined = " ".join(p for p in text_parts if p).strip()
+        if img_count > 0:
+            marker = f"[مرفق {img_count} صور]"
+            combined = f"{combined} {marker}".strip() if combined else marker
+        return combined[:600]
+    if isinstance(raw_content, str):
+        cleaned = re.sub(
+            r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+",
+            "[مرفق 1 صور]",
+            raw_content,
+            flags=re.IGNORECASE,
+        )
+        return cleaned.strip()[:600]
+    return ""
+
+
+def _extract_recent_error_log_snippet(folder: str, max_lines: int = 15, max_chars: int = 1000) -> str:
+    """Return the last N non-empty lines of bot_log.txt, redacted and capped at max_chars."""
+    log_path = os.path.join(folder, "bot_log.txt")
+    if not os.path.isfile(log_path) or os.path.islink(log_path):
+        return ""
+    try:
+        raw_log = read_log_tail(log_path, 4096)
+    except Exception:
+        return ""
+    lines = [ln.rstrip() for ln in raw_log.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    snippet = "\n".join(lines[-max_lines:])
+    snippet = _redact_secrets_text(snippet)
+    return snippet[-max_chars:]
 
 _SECRET_KV_RE = re.compile(
     r'("(?:[^"\\]|\\.)*(?:token|secret|password|passwd|api[_-]?key|apikey|webhook|mongo[a-z_]*uri|authorization|private[_-]?key)'
@@ -3126,7 +3252,10 @@ def _build_ai_chat_system_prompt() -> str:
         "Instead, briefly explain how the code currently works (file path + key behavior) and ask the user what exact error or unexpected behavior they are seeing.\n"
         "6. Truthfulness & Security: NEVER claim code was edited or a patch is ready unless `propose_edit` returned `verified_ready` in this turn "
         "(the user applies the verified diff from the UI card). Never read or expose `.env` or secret values; refer only to variable names. "
-        "Politely decline requests completely unrelated to the hosted project."
+        "Politely decline requests completely unrelated to the hosted project.\n"
+        "7. Error Screenshots (Images): When the user attaches a screenshot of an error (Discord, console, or terminal), "
+        "extract the exact error text, file name, and line number from the image first, then immediately inspect the relevant file "
+        "with `search_code`/`read_lines` before calling `propose_edit`."
     )
 
 
@@ -3135,6 +3264,7 @@ def _build_lightweight_chat_context(
     bot_key: str,
     include_logs: bool,
     attach_file: str = "",
+    omit_logs: bool = False,
 ) -> str:
     """Build a compact ~400-600 token workspace summary with zero pre-stuffed source code."""
     with PROCS_LOCK:
@@ -3162,7 +3292,7 @@ def _build_lightweight_chat_context(
                         exit_code = int(m_exit[-1])
                     except ValueError:
                         pass
-            if include_logs and raw_log:
+            if include_logs and not omit_logs and raw_log:
                 log_tail = _redact_secrets_text(raw_log[-1500:])
         except Exception:
             log_tail = ""
@@ -3417,8 +3547,9 @@ def _extract_agent_usage_tokens(
     body: object,
     fallback_prompt_text: str,
     fallback_completion_text: str,
+    image_count: int = 0,
 ) -> tuple[int, int, int]:
-    """Extract (prompt_tokens, completion_tokens, total_tokens) with max(1, len // 4) fallback."""
+    """Extract (prompt_tokens, completion_tokens, total_tokens) with len//4 (+1500/image) fallback."""
     prompt_toks: int | None = None
     completion_toks: int | None = None
     total_toks: int | None = None
@@ -3437,13 +3568,35 @@ def _extract_agent_usage_tokens(
             if isinstance(tt, (int, float)) and not isinstance(tt, bool) and tt > 0:
                 total_toks = int(tt)
 
+    img_tokens = _VISION_IMAGE_TOKEN_ESTIMATE * max(0, int(image_count))
     if prompt_toks is None:
-        prompt_toks = max(1, len(fallback_prompt_text) // 4)
+        prompt_toks = max(1, (len(fallback_prompt_text) // 4) + img_tokens)
     if completion_toks is None:
         completion_toks = max(1, len(fallback_completion_text) // 4)
     if total_toks is None or total_toks <= 0:
         total_toks = prompt_toks + completion_toks
     return max(1, prompt_toks), max(1, completion_toks), max(1, total_toks)
+
+
+def _extract_message_text_and_image_count(messages: list[dict]) -> tuple[str, int]:
+    """Collect text-only estimate string (excluding base64 image payloads) and image count."""
+    text_parts: list[str] = []
+    img_count = 0
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, str):
+            text_parts.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    text_parts.append(str(part.get("text") or ""))
+                elif part.get("type") == "image_url":
+                    img_count += 1
+        if m.get("tool_calls"):
+            text_parts.append(json.dumps(m["tool_calls"], ensure_ascii=False))
+    return "\n".join(text_parts), img_count
 
 
 def _call_chat_agent_completion(
@@ -3453,22 +3606,20 @@ def _call_chat_agent_completion(
     round_idx: int,
     max_tokens: int,
     meta: dict,
+    require_vision: bool = False,
 ) -> dict | None:
     """Call the 3-tier OpenAI-compatible Waterfall (primary -> secondary -> cloudflare) with native tools."""
     started = time.monotonic()
     budget = max(2.0, float(remaining_budget))
     errors: list[str] = []
-    prompt_est = "\n".join(
-        str(m.get("content") or "") + (json.dumps(m["tool_calls"], ensure_ascii=False) if m.get("tool_calls") else "")
-        for m in messages
-    )
+    prompt_est, image_count = _extract_message_text_and_image_count(messages)
 
     def _left() -> float:
         return budget - (time.monotonic() - started)
 
     def _record(tier_name: str, model_id: str, body: dict, completion_repr: str) -> None:
         provider_name = f"{tier_name}:{model_id}"
-        pt, ct, tt = _extract_agent_usage_tokens(body, prompt_est, completion_repr)
+        pt, ct, tt = _extract_agent_usage_tokens(body, prompt_est, completion_repr, image_count=image_count)
         neurons_f = _compute_call_neurons_float(provider_name, pt, ct)
         meta["llm_calls"] = int(meta.get("llm_calls", 0)) + 1
         meta["provider"] = provider_name
@@ -3501,6 +3652,13 @@ def _call_chat_agent_completion(
         return {"content": text, "tool_calls": tcs}
 
     providers = _build_chat_agent_providers()
+    if require_vision:
+        providers = [p for p in providers if _is_vision_capable_model(p["tier"], p["model"])]
+        if not providers:
+            meta["error"] = "no vision-capable models configured"
+            logger.warning("[AI Chat] vision request skipped: no vision-capable models configured")
+            return None
+
     for prov in providers:
         tier = prov["tier"]
         ep_url = prov["url"]
@@ -3635,8 +3793,12 @@ def _run_ai_chat_loop(
     attach_file: str = "",
     attached_content: str = "",  # retained for call-site compatibility; never pre-stuffed
     budget: float = _CHAT_AGENT_DEADLINE_SECONDS,
+    images: list[str] | None = None,
 ) -> tuple[dict | None, dict]:
     del attached_content  # never pre-stuff source code before the model calls read_lines
+    validated_images = list(images or [])
+    has_images = bool(validated_images)
+    is_error_turn = has_images or bool(_ERROR_MENTION_RE.search(user_message))
     deadline = time.monotonic() + float(budget)
     meta: dict = {
         "provider": "none",
@@ -3648,6 +3810,7 @@ def _run_ai_chat_loop(
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
+        "images_count": len(validated_images),
         "neurons_raw": 0.0,
         "neurons_used": 0,
     }
@@ -3655,11 +3818,13 @@ def _run_ai_chat_loop(
     def time_left() -> float:
         return deadline - time.monotonic()
 
+    turn_error_log = _extract_recent_error_log_snippet(folder, max_lines=15, max_chars=1000) if is_error_turn else ""
     initial_context = _build_lightweight_chat_context(
         folder=folder,
         bot_key=bot_key,
         include_logs=include_logs,
         attach_file=attach_file,
+        omit_logs=bool(turn_error_log),
     )
 
     messages: list[dict] = [
@@ -3667,8 +3832,24 @@ def _run_ai_chat_loop(
         {"role": "user", "content": initial_context},
     ]
     for turn in history[-4:]:
-        messages.append({"role": turn["role"], "content": str(turn["content"])[:600]})
-    messages.append({"role": "user", "content": user_message})
+        sanitized_turn = _sanitize_history_content(turn.get("content", ""))
+        if sanitized_turn:
+            messages.append({"role": turn["role"], "content": sanitized_turn})
+
+    user_turn_text = user_message
+    if turn_error_log:
+        user_turn_text = (
+            f"{user_message}\n\n"
+            f"[RECENT CONSOLE/STDERR LOG (last 15 lines, <=1000 chars)]:\n{turn_error_log}"
+        )
+
+    if has_images:
+        user_turn_content: str | list[dict[str, object]] = [{"type": "text", "text": user_turn_text}]
+        for img_url in validated_images:
+            user_turn_content.append({"type": "image_url", "image_url": {"url": img_url}})
+        messages.append({"role": "user", "content": user_turn_content})
+    else:
+        messages.append({"role": "user", "content": user_turn_text})
 
     verified_state: dict = {"patch": None, "summary_ar": ""}
     final_reply_text = ""
@@ -3689,9 +3870,16 @@ def _run_ai_chat_loop(
             round_idx=round_idx,
             max_tokens=_AGENT_MAX_TOKENS,
             meta=meta,
+            require_vision=has_images,
         )
         if step is None:
             if round_idx == 0 and not gathered_tool_results and verified_state["patch"] is None:
+                if has_images:
+                    return {
+                        "reply": _VISION_FALLBACK_REPLY,
+                        "mode": "chat",
+                        "patch": None,
+                    }, meta
                 return None, meta
             break
         meta["rounds"] = int(meta.get("rounds", 0)) + 1
@@ -3758,6 +3946,7 @@ def _run_ai_chat_loop(
             round_idx=MAX_TOOL_ROUNDS,
             max_tokens=_AGENT_MAX_TOKENS,
             meta=meta,
+            require_vision=has_images,
         )
         if final_step is not None:
             meta["rounds"] = int(meta.get("rounds", 0)) + 1
@@ -3784,7 +3973,7 @@ def _run_ai_chat_loop(
 
     if not final_reply_text:
         return {
-            "reply": _CHAT_HONEST_TIMEOUT_REPLY,
+            "reply": _VISION_FALLBACK_REPLY if has_images else _CHAT_HONEST_TIMEOUT_REPLY,
             "mode": "chat",
             "patch": None,
         }, meta
@@ -3835,12 +4024,19 @@ def api_ai_chat():
     if not os.path.isdir(folder):
         return jsonify({"success": False, "error": "مجلد البوت غير موجود على السيرفر"}), 404
 
-    raw_msg = data.get("message")
-    if not isinstance(raw_msg, str) or not raw_msg.strip():
-        return jsonify({"success": False, "error": "Missing or empty message"}), 400
-    user_message = raw_msg.strip()[:1500]
+    validated_images, img_err = _validate_chat_images(data.get("images"))
+    if img_err:
+        return jsonify({"success": False, "error": img_err}), 400
 
-    # Clamp history strictly to last 4 messages (max 600 chars each)
+    raw_msg = data.get("message")
+    if isinstance(raw_msg, str) and raw_msg.strip():
+        user_message = raw_msg.strip()[:1500]
+    elif validated_images:
+        user_message = _VISION_DEFAULT_PROMPT
+    else:
+        return jsonify({"success": False, "error": "Missing or empty message"}), 400
+
+    # Clamp history strictly to last 4 text-only messages (max 600 chars each; never forward base64 images)
     sanitized_history: list[dict[str, str]] = []
     raw_history = data.get("history")
     if isinstance(raw_history, list):
@@ -3848,10 +4044,9 @@ def api_ai_chat():
             if not isinstance(item, dict):
                 continue
             role = str(item.get("role", "")).strip().lower()
-            content = item.get("content")
-            if role not in {"user", "assistant"} or not isinstance(content, str):
+            if role not in {"user", "assistant"}:
                 continue
-            trimmed = content.strip()[:600]
+            trimmed = _sanitize_history_content(item.get("content"))
             if trimmed:
                 sanitized_history.append({"role": role, "content": trimmed})
 
@@ -3883,6 +4078,7 @@ def api_ai_chat():
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
+        "images_count": len(validated_images),
         "neurons_raw": 0.0,
         "neurons_used": 0,
     }
@@ -3894,12 +4090,14 @@ def api_ai_chat():
             history=sanitized_history,
             include_logs=include_logs,
             attach_file=attach_file,
+            images=validated_images,
         )
     except Exception as exc:  # never let an unexpected error become a 500/504 for the UI
         meta["error"] = f"unexpected {type(exc).__name__}: {exc}"[:300]
         logger.exception("[AI_CHAT] unexpected failure for bot=%s", bot_key)
 
-    if chat_res:
+    llm_calls = int(meta.get("llm_calls", 0))
+    if chat_res and llm_calls > 0:
         neurons_used = max(1, int(round(float(meta.get("neurons_raw", meta.get("neurons_used", 0))))))
     else:
         neurons_used = 0
@@ -3907,14 +4105,17 @@ def api_ai_chat():
     prompt_tokens = int(meta.get("prompt_tokens", 0))
     completion_tokens = int(meta.get("completion_tokens", 0))
     total_tokens = int(meta.get("total_tokens", 0)) or (prompt_tokens + completion_tokens)
-    rounds_used = int(meta.get("rounds", meta.get("llm_calls", 0)))
+    images_used = len(validated_images) if (chat_res and llm_calls > 0) else 0
+    rounds_used = int(meta.get("rounds", llm_calls))
+    provider_used = str(meta.get("provider") or "none")
 
     logger.info(
-        "[AI Chat] tier=%s model=%s rounds=%d tokens=%d",
+        "[AI Chat] tier=%s model=%s rounds=%d tokens=%d images=%d",
         meta.get("tier", "none"),
         meta.get("model", "none"),
         rounds_used,
         total_tokens,
+        images_used,
     )
 
     if chat_res:
@@ -3924,6 +4125,12 @@ def api_ai_chat():
             "mode": chat_res["mode"],
             "patch": chat_res["patch"],
             "neurons_used": neurons_used,
+            "tokens_used": total_tokens,
+            "tokens_limit": AI_DAILY_TOKEN_LIMIT,
+            "images_used": images_used,
+            "images_limit": AI_DAILY_IMAGE_LIMIT,
+            "unlimited_ai": False,
+            "provider_used": provider_used,
             "usage": {
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
@@ -3932,9 +4139,13 @@ def api_ai_chat():
         }), 200
 
     fallback_reply = (
-        "المساعد الذكي مشغول حالياً أو وصل لحد الطلبات المؤقت. حاول مجدداً بعد 15 ثانية."
-        if _has_ai_keys()
-        else "خدمة المساعد الذكي غير مفعلة حالياً لعدم توفر مفاتيح الذكاء الاصطناعي في إعدادات الخادم."
+        _VISION_FALLBACK_REPLY
+        if validated_images
+        else (
+            "المساعد الذكي مشغول حالياً أو وصل لحد الطلبات المؤقت. حاول مجدداً بعد 15 ثانية."
+            if _has_ai_keys()
+            else "خدمة المساعد الذكي غير مفعلة حالياً لعدم توفر مفاتيح الذكاء الاصطناعي في إعدادات الخادم."
+        )
     )
     return jsonify({
         "success": True,
@@ -3942,6 +4153,12 @@ def api_ai_chat():
         "mode": "chat",
         "patch": None,
         "neurons_used": 0,
+        "tokens_used": 0,
+        "tokens_limit": AI_DAILY_TOKEN_LIMIT,
+        "images_used": 0,
+        "images_limit": AI_DAILY_IMAGE_LIMIT,
+        "unlimited_ai": False,
+        "provider_used": "none",
         "usage": {
             "prompt_tokens": 0,
             "completion_tokens": 0,
