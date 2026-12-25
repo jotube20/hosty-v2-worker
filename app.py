@@ -2850,6 +2850,41 @@ def _find_surrounding_context_for_failed_patch(fpath: str, old_code: str) -> str
     return _redact_secrets_text("\n\n".join(blocks))[:2600]
 
 
+def _strip_single_line_comment(line: str) -> str:
+    """Strip trailing // or # single-line comment when outside string quotes."""
+    in_quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if in_quote is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "#" or (ch == "/" and i + 1 < n and line[i + 1] == "/"):
+            return line[:i]
+        i += 1
+    return line
+
+
+def _normalize_code_for_noop_check(code: str) -> str:
+    """Remove single-line comments (//, #) and normalize whitespace for no-op patch detection."""
+    stripped_lines = [_strip_single_line_comment(ln) for ln in code.splitlines()]
+    return re.sub(r"\s+", " ", "\n".join(stripped_lines)).strip()
+
+
 def _tool_propose_edit(
     folder: str,
     verified_state: dict,
@@ -2896,6 +2931,20 @@ def _tool_propose_edit(
 
     old_str = old_code if isinstance(old_code, str) else ""
     new_str = new_code if isinstance(new_code, str) else ""
+    if old_str and _normalize_code_for_noop_check(old_str) == _normalize_code_for_noop_check(new_str):
+        return json.dumps(
+            {
+                "status": "verification_failed",
+                "file": cleaned,
+                "error": (
+                    "Trivial/no-op patch rejected: after removing comments and normalizing whitespace, "
+                    "old_code and new_code are identical. Do not propose comment-only or cosmetic patches — "
+                    "either fix a real logic bug or ask the user what exact error or unexpected behavior they are seeing."
+                ),
+            },
+            ensure_ascii=False,
+        )
+
     resolved: dict[str, str] = {}
     ok, verify_err = verify_proposed_patch(
         folder,
@@ -3038,11 +3087,16 @@ def _build_ai_chat_system_prompt() -> str:
         "1. Language: Always reply to the user in clear, natural Arabic matching their tone/dialect, without emojis.\n"
         "2. Evidence & Root-Cause First: No source code is preloaded. Never guess, invent filenames/line numbers, or say 'لا أعلم / معرفش' without checking. "
         "Use `list_files`, `search_code`, and `read_lines` across any language or directory structure to inspect actual code and trace the true root cause "
-        "(e.g., trace both read and write/save paths rather than applying superficial bandages).\n"
+        "(e.g., trace both read and write/save paths rather than applying superficial bandages). "
+        "When searching for a command or feature (e.g., `tax`), check `list_files` and inspect ALL relevant `search_code` hits across command folders "
+        "(such as `commands/`, `cogs/`, `handlers/`) as well as the entry file before concluding you found the right file.\n"
         "3. Proposing Edits (`propose_edit`): Whenever the user asks to fix, edit, add, or change code — or once you confirm a concrete code bug fix — "
         "read the exact target lines with `read_lines` first, then call `propose_edit(file, old_code, new_code, summary_ar)` with verbatim raw `old_code` "
         "(never include `NNN | ` line numbers). If `propose_edit` returns `verification_failed`, use `surrounding_real_lines` and `error` to self-correct immediately.\n"
-        "4. Truthfulness & Security: NEVER claim code was edited or a patch is ready unless `propose_edit` returned `verified_ready` in this turn "
+        "4. No Cosmetic / Speculative Edits: NEVER make cosmetic, comment-only, formatting-only, or no-op edits. "
+        "If the user asks to fix something without describing the symptom and the inspected code has no clear bug, DO NOT call `propose_edit`. "
+        "Instead, briefly explain how the code currently works (file path + key behavior) and ask the user what exact error or unexpected behavior they are seeing.\n"
+        "5. Truthfulness & Security: NEVER claim code was edited or a patch is ready unless `propose_edit` returned `verified_ready` in this turn "
         "(the user applies the verified diff from the UI card). Never read or expose `.env` or secret values; refer only to variable names. "
         "Politely decline requests completely unrelated to the hosted project."
     )
