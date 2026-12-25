@@ -2503,10 +2503,10 @@ def _strip_emojis(text: str) -> str:
 # NATIVE TOOL-CALLING AI CHAT AGENT (/api/ai_chat)
 # ==============================================================================
 _CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]  # used by _ai_diagnose_crash_ar
-_AGENT_CF_MODELS = ("@cf/zai-org/glm-4.7-flash", "@cf/qwen/qwen3-30b-a3b-fp8")
-MAX_TOOL_ROUNDS = 5
-_CHAT_AGENT_DEADLINE_SECONDS = 35.0
-_CHAT_AGENT_HTTP_TIMEOUT = 14.0
+_AGENT_CF_MODELS = ("@cf/openai/gpt-oss-120b", "@cf/qwen/qwen3-30b-a3b-fp8")
+MAX_TOOL_ROUNDS = 3
+_CHAT_AGENT_DEADLINE_SECONDS = 8.5
+_CHAT_AGENT_HTTP_TIMEOUT = 6.0
 _AGENT_MAX_FILE_BYTES = 3 * 1024 * 1024  # 3 MB cap per workspace file
 _AGENT_READ_MAX_LINES = 120              # hard cap per read_lines call
 _AGENT_SEARCH_MAX_HITS = 25              # max matches returned by search_code
@@ -3089,7 +3089,9 @@ def _build_ai_chat_system_prompt() -> str:
         "Use `list_files`, `search_code`, and `read_lines` across any language or directory structure to inspect actual code and trace the true root cause "
         "(e.g., trace both read and write/save paths rather than applying superficial bandages). "
         "When searching for a command or feature (e.g., `tax`), check `list_files` and inspect ALL relevant `search_code` hits across command folders "
-        "(such as `commands/`, `cogs/`, `handlers/`) as well as the entry file before concluding you found the right file.\n"
+        "(such as `commands/`, `cogs/`, `handlers/`) as well as the entry file before concluding you found the right file. "
+        "To stay within the tight round and time budget, batch independent tool calls (e.g., `list_files`, multiple `search_code` or `read_lines` calls) "
+        "in parallel in the same round whenever possible.\n"
         "3. Proposing Edits (`propose_edit`): Whenever the user asks to fix, edit, add, or change code — or once you confirm a concrete code bug fix — "
         "read the exact target lines with `read_lines` first, then call `propose_edit(file, old_code, new_code, summary_ar)` with verbatim raw `old_code` "
         "(never include `NNN | ` line numbers). If `propose_edit` returns `verification_failed`, use `surrounding_real_lines` and `error` to self-correct immediately.\n"
@@ -3316,7 +3318,7 @@ def _call_chat_agent_completion(
 ) -> dict | None:
     """Call Cloudflare Workers AI /ai/v1/chat/completions with native OpenAI tools (plus OpenAI-compatible fallback)."""
     started = time.monotonic()
-    budget = max(3.0, float(remaining_budget))
+    budget = max(2.0, float(remaining_budget))
     errors: list[str] = []
     prompt_est = "\n".join(str(m.get("content") or "") for m in messages)
 
@@ -3361,18 +3363,19 @@ def _call_chat_agent_completion(
             if rem < 2.5:
                 errors.append("cloudflare: deadline reached")
                 break
-            req_timeout = max(2.5, min(_CHAT_AGENT_HTTP_TIMEOUT, rem))
+            req_timeout = max(2.0, min(_CHAT_AGENT_HTTP_TIMEOUT, rem))
             payload: dict[str, object] = {
                 "model": cf_model,
                 "messages": messages,
                 "max_tokens": max_tokens,
-                "temperature": 0.1,
+                "temperature": 0.2,
+                "frequency_penalty": 0.25,
             }
             if tools:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
-            if cf_model == "@cf/zai-org/glm-4.7-flash":
-                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            if cf_model == "@cf/openai/gpt-oss-120b":
+                payload["reasoning_effort"] = "low"
             try:
                 res = requests.post(
                     cf_url,
@@ -3510,8 +3513,12 @@ def _run_ai_chat_loop(
         {"role": "system", "content": _build_ai_chat_system_prompt()},
         {"role": "user", "content": initial_context},
     ]
-    for turn in history:
-        messages.append({"role": turn["role"], "content": turn["content"]})
+    for turn in history[-4:]:
+        t_role = turn["role"]
+        t_content = turn["content"]
+        if t_role == "assistant":
+            t_content = t_content[:600]
+        messages.append({"role": t_role, "content": t_content})
     messages.append({"role": "user", "content": user_message})
 
     verified_state: dict = {"patch": None, "summary_ar": ""}
@@ -3529,7 +3536,7 @@ def _run_ai_chat_loop(
             tools=_CHAT_AGENT_TOOLS if allow_tools else None,
             remaining_budget=rem,
             round_idx=round_idx,
-            max_tokens=1800,
+            max_tokens=1024,
             meta=meta,
         )
         if step is None:
@@ -3652,18 +3659,19 @@ def api_ai_chat():
         return jsonify({"success": False, "error": "Missing or empty message"}), 400
     user_message = raw_msg.strip()[:1500]
 
-    # Clamp history strictly to last 6 turns and max 1000 chars per turn
+    # Clamp history strictly to last 4 messages (max 600 chars for prior assistant messages, 1000 for user)
     sanitized_history: list[dict[str, str]] = []
     raw_history = data.get("history")
     if isinstance(raw_history, list):
-        for item in raw_history[-6:]:
+        for item in raw_history[-4:]:
             if not isinstance(item, dict):
                 continue
             role = str(item.get("role", "")).strip().lower()
             content = item.get("content")
             if role not in {"user", "assistant"} or not isinstance(content, str):
                 continue
-            trimmed = content.strip()[:1000]
+            max_len = 600 if role == "assistant" else 1000
+            trimmed = content.strip()[:max_len]
             if trimmed:
                 sanitized_history.append({"role": role, "content": trimmed})
 
