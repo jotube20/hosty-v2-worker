@@ -1,0 +1,38 @@
+name: Sync to ModelScope Studio
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-modelscope-main
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Push to ModelScope Studio
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push to ModelScope Studio (master)
+        env:
+          MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MODELSCOPE_TOKEN}" ]; then
+            echo "::error::MODELSCOPE_TOKEN secret is missing in repository settings."
+            exit 1
+          fi
+          trap 'git remote remove modelscope >/dev/null 2>&1 || true' EXIT
+          git remote remove modelscope >/dev/null 2>&1 || true
+          git remote add modelscope "https://oauth2:${MODELSCOPE_TOKEN}@www.modelscope.ai/studios/Joeyyy/gmblyas-2.git"
+          git push --force modelscope HEAD:refs/heads/master
