@@ -8,9 +8,11 @@ import shutil
 import hashlib
 import logging
 import zipfile
+import fnmatch
 import tempfile
 import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import requests
 import psutil
@@ -2497,65 +2499,29 @@ def _strip_emojis(text: str) -> str:
     return cleaned.strip()
 
 
-_PATCH_INTENT_RE = re.compile(
-    r"(جهّز لي إصلاح|جهز لي اصلاح|إصلاح الكود|اصلاح الكود|عدل الكود|عدّل الكود|عدل|تعديل|صلّح|صلح|إصلاح|اصلاح|باتش|طبق|صحح|غير الكود|اكتب الكود|نعم|موافق|أيوة|ايوه|patch|fix|edit|diff|apply|change|update|modify)",
-    re.IGNORECASE,
-)
-
-# Explicit edit/fix intent in formal or colloquial Arabic (Egyptian / Gulf / Levantine) and English.
-# NOTE: bare "غير" is intentionally excluded ("البوت غير شغال" is a problem report, not an edit request).
-_FIX_PHRASES_AR = (
-    r"جهّ?ز لي (?:ال)?[إا]صلاح|[إا]صلاح (?:ال)?(?:كود|خطأ|مشكل)|عدّ?ل (?:ال)?كود|تعديل (?:ال)?كود|غيّ?ر (?:ال)?كود"
-)
-_FIX_VERBS_AR = (
-    r"(?:اضف|أضف|ضيف|اضيف|أضيف|عدّ?ل|اعدل|أعدل|صلّ?ح|[إأا]صلح|بدّ?ل|ابدل|أبدل|غيّر|غير(?=(?:ها|هم|هن|ه|لي|ني)(?!\w))|اغيّ?ر|أغيّ?ر|"
-    r"حط|احط|أحط|خلّ?ي|شيل|احذف|امسح|ازل|أزل)(?:ها|هم|هن|ه|لي|ني)?"
-)
-_EXPLICIT_FIX_RE = re.compile(
-    rf"(?:{_FIX_PHRASES_AR})|(?<!\w)(?:{_FIX_VERBS_AR})(?!\w)|\b(?:fix|patch|edit|add|change|replace|remove|update|modify)\b",
-    re.IGNORECASE,
-)
-_STALLING_REPLY_RE = re.compile(
-    r"(سأقوم بقراءة|سأقرأ الكود|سأفحص الكود|سأقوم بفحص|سأبحث في|جاري قراءة|دعني أقرأ|سأتحقق من الملف|سأقوم بتعديل|سأعدل|جاري فحص)",
-    re.IGNORECASE,
-)
-_FALSE_EDIT_CLAIM_RE = re.compile(
-    r"(لقد قمت بتعديل|قمت بتعديل|(?<!ي)تم تعديل (?:ال)?(?:كود|ملف)|قمت بتغيير (?:ال)?كود|عدّ?لت (?:ال)?(?:كود|ملف))",
-    re.IGNORECASE,
-)
-_CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]
-_CHAT_PATCH_CF_MODELS = ["@cf/zai-org/glm-4.7-flash", "@cf/qwen/qwen3-30b-a3b-fp8"]
-_CHAT_TOTAL_BUDGET_SECONDS = 32.0
-_CHAT_CF_TIMEOUT = 12.0
-_CHAT_FALLBACK_TIMEOUT = 10.0
-_CHAT_SEARCH_EXTENSIONS = frozenset({".py", ".js", ".mjs", ".cjs", ".json"})
-_CHAT_SKIP_FILES = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml"})
-_CHAT_TOKEN_STOPLIST = frozenset({
-    "discord.js", "discord.py", "node.js", "package.json", "index.js", "main.js", "main.py",
-    "console.log", "module.exports", "process.env", "require", "undefined",
-    "the", "and", "for", "with", "from", "into", "this", "that", "have", "what", "when", "where",
-    "why", "how", "can", "you", "fix", "edit", "add", "change", "update", "modify", "patch",
-    "delete", "remove", "replace", "line", "file", "code", "bot", "error", "help", "please",
-    "check", "show", "make", "want", "need", "does", "work", "not", "true", "false", "null", "none",
+# ==============================================================================
+# NATIVE TOOL-CALLING AI CHAT AGENT (/api/ai_chat)
+# ==============================================================================
+_CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]  # used by _ai_diagnose_crash_ar
+_AGENT_CF_MODELS = ("@cf/zai-org/glm-4.7-flash", "@cf/qwen/qwen3-30b-a3b-fp8")
+MAX_TOOL_ROUNDS = 5
+_CHAT_AGENT_DEADLINE_SECONDS = 35.0
+_CHAT_AGENT_HTTP_TIMEOUT = 14.0
+_AGENT_MAX_FILE_BYTES = 3 * 1024 * 1024  # 3 MB cap per workspace file
+_AGENT_READ_MAX_LINES = 120              # hard cap per read_lines call
+_AGENT_SEARCH_MAX_HITS = 25              # max matches returned by search_code
+_AGENT_EXCLUDED_DIRS = frozenset({
+    "node_modules",
+    ".hosty_libs",
+    "__pycache__",
+    ".git",
+    "venv",
+    ".venv",
 })
-_ARABIC_DIGITS_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
-_OUTLINE_LANDMARK_RE = re.compile(
-    r"(?:\bfunction\b|\basync\b|\bclient\.on\b|\bclient\.once\b|\bstartsWith\b|\bprefix\b|\bsetName\b|\bmodule\.exports\b|\bdef\s+[A-Za-z_]|@(?:bot|client)\.)",
-    re.IGNORECASE,
-)
-_AR_CODE_HINTS: tuple[tuple[str, str], ...] = (
-    (r"بريفكس|بادئة", "prefix"),
-    (r"ترحيب", "welcome"),
-    (r"تذكرة|تكت|تيكت", "ticket"),
-    (r"إمبيد|امبيد", "embed"),
-    (r"لون|ألوان|الوان", "color"),
-    (r"حظر|بان", "ban"),
-    (r"طرد|كيك", "kick"),
-)
+_AGENT_LOCKFILES = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml"})
 _CHAT_HONEST_TIMEOUT_REPLY = (
-    "استغرق تحليل الملفات وقتاً أطول من المتوقع، جرّب تحديد اسم الملف في القائمة أعلاه أو إعادة المحاولة."
+    "انتهى الوقت المخصص لتحليل الملفات في هذه الجولة. حدد اسم الملف أو السؤال بشكل أدق وأعد المحاولة."
 )
-_REPLY_KEYS = ("reply", "explanation_ar", "explanation", "message", "answer", "analysis", "summary")
 
 _SECRET_KV_RE = re.compile(
     r'("(?:[^"\\]|\\.)*(?:token|secret|password|passwd|api[_-]?key|apikey|webhook|mongo[a-z_]*uri|authorization|private[_-]?key)'
@@ -2572,639 +2538,523 @@ def _redact_secrets_text(text: str) -> str:
     return _DISCORD_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
 
 
-def _extract_reply_text(resp: dict | None) -> str:
-    if not isinstance(resp, dict):
-        return ""
-    for key in _REPLY_KEYS:
-        val = resp.get(key)
-        if isinstance(val, str) and val.strip():
-            return _strip_emojis(val.strip())
-    return ""
+def _is_protected_agent_file(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip("/")
+    base = os.path.basename(norm).lower()
+    if not base:
+        return False
+    if _is_sensitive_env_file(norm) or base == BACKUP_FILENAME.lower():
+        return True
+    if base in {"id_rsa", "id_ed25519", ".npmrc", ".pypirc"} or base.endswith((".pem", ".key")):
+        return True
+    return False
 
 
-def _read_head_lines(fpath: str, max_lines: int) -> tuple[str, int]:
-    """Return (first max_lines lines, total line count) of a text file."""
-    lines: list[str] = []
-    total = 0
-    with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-        for raw in f:
-            total += 1
-            if total <= max_lines:
-                lines.append(raw.rstrip("\n"))
-    return "\n".join(lines), total
+def _format_compact_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes}B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024.0:.1f}KB"
+    return f"{num_bytes / (1024.0 * 1024.0):.2f}MB"
 
 
-def _chat_manifest_parts(folder: str) -> list[str]:
-    """package.json / requirements.txt (<= 80 lines) and config.json / settings.json (<= 120 lines)."""
-    parts: list[str] = []
-
-    def _safe_file(rel: str) -> str | None:
-        if _is_sensitive_env_file(rel) or not is_safe_path(folder, rel):
-            return None
-        fp = os.path.join(folder, rel)
-        if os.path.islink(fp) or not os.path.isfile(fp):
-            return None
-        return fp
-
-    for rel in ("package.json", "requirements.txt"):
-        fp = _safe_file(rel)
-        if not fp:
-            continue
-        try:
-            text, total = _read_head_lines(fp, 80)
-        except OSError:
-            continue
-        if total > 80 and rel == "package.json":
-            try:
-                with open(fp, "r", encoding="utf-8", errors="replace") as pf:
-                    pkg = json.load(pf)
-                slim = {k: pkg.get(k) for k in ("main", "type", "dependencies", "devDependencies") if k in pkg}
-                text = json.dumps(slim, ensure_ascii=False, indent=1)[:3000]
-            except Exception:
-                pass
-        elif total > 80:
-            text += "\n... (truncated)"
-        parts.append(f"[{rel}]\n{_redact_secrets_text(text)}")
-
-    for rel in ("config.json", "settings.json", "config/config.json", "config/settings.json"):
-        fp = _safe_file(rel)
-        if not fp:
-            continue
-        try:
-            text, total = _read_head_lines(fp, 120)
-        except OSError:
-            continue
-        if total > 120:
-            parts.append(f"[{rel}] (skipped: {total} lines, use read_file to inspect specific parts)")
-            continue
-        parts.append(f"[{rel}]\n{_redact_secrets_text(text)}")
-    return parts
-
-
-def _build_file_outline(fpath: str, max_entries: int = 65) -> tuple[str, int]:
-    """Build a compact numbered outline (up to 65 key landmarks) across the entire file."""
-    landmarks: list[tuple[int, str]] = []
-    total_lines = 0
-    with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-        for idx, raw in enumerate(f, 1):
-            total_lines = idx
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            if _OUTLINE_LANDMARK_RE.search(stripped):
-                landmarks.append((idx, stripped[:120]))
-
-    if len(landmarks) > max_entries:
-        step = len(landmarks) / float(max_entries)
-        sampled = [landmarks[min(int(i * step), len(landmarks) - 1)] for i in range(max_entries)]
-        landmarks = sampled
-
-    outline_lines = [f"{ln:4d} | {txt}" for ln, txt in landmarks]
-    return _redact_secrets_text("\n".join(outline_lines)), total_lines
-
-
-def _extract_mentioned_line_refs(
-    folder: str,
-    user_message: str,
-    attach_file: str = "",
-) -> list[tuple[str, int]]:
-    """Extract explicit line-number references like 'سطر 300', 'السطر 300', 'line 300', ':300', 'index.js:300'."""
-    if not user_message:
-        return []
-    norm_msg = user_message.translate(_ARABIC_DIGITS_TRANS)
-    refs: list[tuple[str, int]] = []
-    seen: set[tuple[str, int]] = set()
-
-    def _resolve_file_hint(raw_hint: str) -> str | None:
-        cand = raw_hint.strip().strip("\"'`").replace("\\", "/").lstrip("./")
-        if not cand or _is_sensitive_env_file(cand) or os.path.basename(cand) == BACKUP_FILENAME:
-            return None
-        if is_safe_path(folder, cand) and os.path.isfile(os.path.join(folder, cand)):
-            return cand
-        base = os.path.basename(cand).lower()
-        for root, dirs, files in os.walk(folder, followlinks=False):
-            dirs[:] = [d for d in sorted(dirs) if d not in _EXCLUDED_PROJECT_DIRS and not os.path.islink(os.path.join(root, d))]
-            for fname in sorted(files):
-                if fname.lower() == base:
-                    rel = os.path.relpath(os.path.join(root, fname), folder).replace("\\", "/")
-                    if is_safe_path(folder, rel) and not _is_sensitive_env_file(rel):
-                        return rel
+def _normalize_rel_agent_path(raw_path: object) -> str | None:
+    if not isinstance(raw_path, str):
         return None
-
-    # Default target file when only a bare line number is given: attach_file -> mentioned file -> main_file
-    default_target = ""
-    if attach_file and is_safe_path(folder, attach_file) and os.path.isfile(os.path.join(folder, attach_file)):
-        default_target = attach_file
-    if not default_target:
-        for fm in re.finditer(r"[A-Za-z0-9_.\-/\\]{1,120}\.[A-Za-z0-9]{1,8}(?![A-Za-z0-9_])", norm_msg):
-            resolved = _resolve_file_hint(fm.group(0))
-            if resolved:
-                default_target = resolved
-                break
-    if not default_target:
-        default_target = detect_main_file(folder) or ""
-
-    def _push(rel_file: str, line_num: int) -> None:
-        if not rel_file or line_num < 1:
-            return
-        key = (rel_file, line_num)
-        if key not in seen:
-            seen.add(key)
-            refs.append(key)
-
-    # 1. Explicit file:line (e.g. index.js:300 or commands/ping.js:45)
-    for m in re.finditer(r"([A-Za-z0-9_.\-/\\]{1,120}\.[A-Za-z0-9]{1,8}):(\d{1,6})\b", norm_msg):
-        resolved = _resolve_file_hint(m.group(1))
-        if resolved:
-            _push(resolved, int(m.group(2)))
-
-    # 2. Arabic / English line number phrases (سطر 300, السطر 300, سطر رقم 300, line 300, line #300)
-    for m in re.finditer(r"(?:(?:ال)?سطر(?:\s+رقم)?\s*[:#]?\s*|\bline\b\s*[:#]?\s*)(\d{1,6})\b", norm_msg, re.IGNORECASE):
-        if default_target:
-            _push(default_target, int(m.group(1)))
-
-    # 3. Bare :300 (preceded by start of string or whitespace so timestamps like 12:30 are ignored)
-    for m in re.finditer(r"(?:^|\s):(\d{1,6})\b", norm_msg):
-        if default_target:
-            _push(default_target, int(m.group(1)))
-
-    return refs[:3]
+    cleaned = raw_path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.rstrip("/")
+    if not cleaned or "\x00" in cleaned:
+        return None
+    return cleaned
 
 
-def _presearch_chat_context(
-    folder: str,
-    bot_key: str,
-    log_text: str,
-    history: list[dict[str, str]],
-    user_message: str,
-    attach_file: str = "",
-    include_main_fallback: bool = False,
-    time_cap: float = 1.5,
-) -> list[dict]:
-    """Fast local Python pre-search: up to 3 code windows (+-25 lines, max 3200 chars) matching line refs/files/errors/symbols."""
-    started = time.monotonic()
+def _is_binary_file_fast(fpath: str, fname: str) -> bool:
+    _, ext = os.path.splitext(fname.lower())
+    if ext in _BINARY_EXTENSIONS:
+        return True
+    try:
+        with open(fpath, "rb") as bf:
+            head = bf.read(1024)
+        return b"\x00" in head
+    except OSError:
+        return True
 
-    # Locally scan the last 4500 chars of bot_log.txt for deep stacktraces (0 extra Neurons; LLM prompt stays at 1500 chars)
-    local_log = log_text or ""
-    bot_log_fp = os.path.join(folder, "bot_log.txt")
-    if os.path.isfile(bot_log_fp) and not os.path.islink(bot_log_fp):
-        try:
-            disk_tail = read_log_tail(bot_log_fp, 6000)[-4500:]
-            if len(disk_tail) >= len(local_log):
-                local_log = disk_tail
-            elif local_log and local_log not in disk_tail:
-                local_log = f"{disk_tail}\n{local_log}"[-4500:]
-        except Exception:
-            pass
-    local_log = local_log[-4500:]
 
-    corpus_parts = [local_log]
-    for h in history[-4:]:
-        corpus_parts.append(h.get("content", ""))
-    corpus_parts.append(user_message or "")
-    corpus = "\n".join(corpus_parts)
+def _tool_list_files(folder: str, subdir: object = "") -> str:
+    raw_sub = subdir if isinstance(subdir, str) else ""
+    cleaned_sub = raw_sub.strip().replace("\\", "/")
+    while cleaned_sub.startswith("./"):
+        cleaned_sub = cleaned_sub[2:]
+    cleaned_sub = cleaned_sub.rstrip("/")
 
-    windows: list[dict] = []
-    seen_spans: list[tuple[str, int]] = []
+    if cleaned_sub in {"", "."}:
+        target_dir = os.path.realpath(folder)
+    else:
+        if cleaned_sub.startswith("/") or not is_safe_path(folder, cleaned_sub):
+            return "Access denied: path escapes workspace."
+        if any(part in _AGENT_EXCLUDED_DIRS for part in cleaned_sub.split("/")):
+            return "Access denied: excluded directory."
+        if _is_protected_agent_file(cleaned_sub):
+            return "Access denied: protected path."
+        cand_dir = os.path.join(folder, cleaned_sub)
+        if os.path.islink(cand_dir):
+            return "Access denied: symbolic links are not allowed."
+        if not os.path.isdir(cand_dir):
+            return f"Error: directory not found: {cleaned_sub}"
+        target_dir = cand_dir
 
-    def _add_window(rel_path: str, focus_ln: int, reason: str) -> None:
-        if len(windows) >= 3:
-            return
-        for prev_rel, prev_ln in seen_spans:
-            if prev_rel == rel_path and abs(prev_ln - focus_ln) <= 25:
-                return
-        fpath = os.path.join(folder, rel_path)
-        if (
-            not is_safe_path(folder, rel_path)
-            or _is_sensitive_env_file(rel_path)
-            or os.path.basename(rel_path) == BACKUP_FILENAME
-            or os.path.islink(fpath)
-            or not os.path.isfile(fpath)
-        ):
-            return
-        try:
-            s_ln, e_ln, snippet = _read_numbered_window(fpath, max(1, focus_ln - 25), focus_ln + 25)
-            if not snippet:
-                return
-            seen_spans.append((rel_path, focus_ln))
-            windows.append({
-                "file": rel_path,
-                "focus_line": focus_ln,
-                "start_line": s_ln,
-                "end_line": e_ln,
-                "reason": reason,
-                "snippet": _redact_secrets_text(snippet[:3200]),
-            })
-        except OSError:
-            pass
+    entries: list[str] = []
+    max_entries = 120
+    total_entries = 0
 
-    # 0. Explicit line-number mentions in user_message (e.g. سطر 300, السطر 300, line 300, :300)
-    for rel_line_file, ln_num in _extract_mentioned_line_refs(folder, user_message, attach_file=attach_file):
-        _add_window(rel_line_file, ln_num, f"line_ref:{ln_num}")
-    if len(windows) >= 3:
-        return windows
+    for root, dirs, files in os.walk(target_dir, followlinks=False):
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            dp = os.path.join(root, d)
+            if d in _AGENT_EXCLUDED_DIRS or os.path.islink(dp):
+                continue
+            rel_d = os.path.relpath(dp, folder).replace("\\", "/")
+            if not is_safe_path(folder, rel_d):
+                continue
+            kept_dirs.append(d)
+            if root == target_dir:
+                total_entries += 1
+                if len(entries) < max_entries:
+                    entries.append(f"[dir]  {rel_d}/")
+        dirs[:] = kept_dirs
 
-    # 1. Stack-trace file:line references (most recent / innermost frames prioritized first across 4500-char log tail)
-    trace_hits: list[tuple[int, str, int]] = []
-    for m in re.finditer(r'File\s+["\']([^"\'\r\n]+)["\'],\s*line\s+(\d+)', corpus):
-        rel = _resolve_trace_path(folder, m.group(1), bot_key)
-        if rel:
-            trace_hits.append((m.start(), rel, int(m.group(2))))
-    for m in re.finditer(r'\bat\s+(?:[^\s(\r\n]+\s+\()?([^()\r\n]+?):(\d+):(\d+)\)?', corpus):
-        rel = _resolve_trace_path(folder, m.group(1), bot_key)
-        if rel:
-            trace_hits.append((m.start(), rel, int(m.group(2))))
-    for m in re.finditer(r'(?m)^\s*([^\s():\r\n][^:\r\n]*\.(?:js|mjs|cjs|ts|py)):(\d+)(?::(\d+))?', corpus):
-        rel = _resolve_trace_path(folder, m.group(1), bot_key)
-        if rel:
-            trace_hits.append((m.start(), rel, int(m.group(2))))
-    for _, rel, ln_num in sorted(trace_hits, key=lambda item: item[0], reverse=True):
-        _add_window(rel, ln_num, "stacktrace")
-        if len(windows) >= 3:
-            return windows
-
-    # 2. Files / paths / error symbols / 0-Neuron high-signal message tokens
-    tokens: list[str] = []
-    file_candidates: list[str] = []
-    raw_umsg = user_message or ""
-    norm_umsg = raw_umsg.translate(_ARABIC_DIGITS_TRANS)
-
-    def _push_token(val: str, min_len: int = 4, allow_stoplist: bool = False) -> None:
-        tok = val.strip().strip("\"'`“”‘’«»")
-        if (
-            len(tok) >= min_len
-            and tok not in tokens
-            and (allow_stoplist or tok.lower() not in _CHAT_TOKEN_STOPLIST)
-            and not tok.lower().startswith(("http://", "https://", "node:", "node_modules"))
-        ):
-            tokens.append(tok)
-
-    def _push_file_cand(val: str) -> None:
-        cand = val.strip().strip("\"'`").replace("\\", "/").lstrip("./")
-        if cand and cand not in file_candidates and not cand.lower().startswith(("http://", "https://", "node:")):
-            file_candidates.append(cand)
-
-    # 0-Neuron local high-signal extraction from user_message (IDs, hex colors, slash/prefix commands, quoted Arabic/English)
-    for m in re.finditer(r"\b\d{17,20}\b", norm_umsg):
-        _push_token(m.group(0))
-    hex_cores: list[str] = []
-    for m in re.finditer(r"(?:#|0x)[0-9a-fA-F]{6}", norm_umsg):
-        full_hex = m.group(0)
-        _push_token(full_hex)
-        core_hex = full_hex[1:] if full_hex.startswith("#") else full_hex[2:]
-        if core_hex not in hex_cores:
-            hex_cores.append(core_hex)
-    for m in re.finditer(r"(?:^|\s)[/!?]([A-Za-z0-9_-]{2,32})\b", norm_umsg):
-        cmd_tok = m.group(1)
-        if len(cmd_tok) == 2:
-            _push_token(m.group(0).strip(), min_len=2, allow_stoplist=True)
-        _push_token(cmd_tok, min_len=2, allow_stoplist=True)
-    for m in re.finditer(
-        r'"([^"\r\n]{2,120})"|\'([^\'\r\n]{2,120})\'|`([^`\r\n]{2,120})`|“([^”\r\n]{2,120})”|‘([^’\r\n]{2,120})’|«([^»\r\n]{2,120})»',
-        raw_umsg,
-    ):
-        q_val = next((g for g in m.groups() if g), "")
-        if q_val:
-            _push_token(q_val.replace("\\", "/"), min_len=2, allow_stoplist=True)
-
-    if attach_file:
-        _push_token(attach_file)
-        _push_token(os.path.basename(attach_file))
-
-    # Prioritize file names and code identifiers directly in user_message before broader log/history corpus
-    for m in re.finditer(r"[A-Za-z0-9_.\-/\\]{1,120}\.[A-Za-z0-9]{1,8}(?![A-Za-z0-9_])", norm_umsg):
-        raw_p = m.group(0).replace("\\", "/")
-        _push_file_cand(raw_p)
-        _push_token(raw_p)
-        base_p = os.path.basename(raw_p)
-        if base_p and base_p != raw_p:
-            _push_file_cand(base_p)
-            _push_token(base_p)
-    for m in re.finditer(r"\b([A-Za-z][A-Za-z0-9]{0,40}(?:_[A-Za-z0-9]{1,40}|[a-z][A-Z][A-Za-z0-9]{0,40}))\b", raw_umsg):
-        _push_token(m.group(1), min_len=3)
-
-    for m in re.finditer(
-        r"(?:ReferenceError|NameError|TypeError|AttributeError):\s*(?:name\s+['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?|([A-Za-z_][A-Za-z0-9_]*)\s+is not defined|[^\r\n]*has no attribute\s+['\"]([A-Za-z_][A-Za-z0-9_]*)['\"])",
-        corpus,
-    ):
-        sym = m.group(1) or m.group(2) or m.group(3)
-        if sym:
-            _push_token(sym, min_len=3)
-
-    # NOTE: bounded quantifiers on purpose: an unbounded pattern here backtracks catastrophically on long
-    # dot-less runs (e.g. a 1500-char message pasted without spaces), which would hang the request.
-    for m in re.finditer(r"[A-Za-z0-9_.\-/\\]{1,120}\.[A-Za-z0-9]{1,8}(?![A-Za-z0-9_])", corpus):
-        raw_p = m.group(0).replace("\\", "/")
-        _push_file_cand(raw_p)
-        _push_token(raw_p)
-        base_p = os.path.basename(raw_p)
-        if base_p and base_p != raw_p:
-            _push_file_cand(base_p)
-            _push_token(base_p)
-    for m in re.finditer(r"['\"`]([^'\"`\r\n]{4,100})['\"`]", corpus):
-        _push_token(m.group(1).replace("\\", "/"))
-    for m in re.finditer(r"\b([A-Za-z][A-Za-z0-9_-]{2,35})\b", raw_umsg):
-        _push_token(m.group(1), min_len=3)
-    for ar_pat, en_kw in _AR_CODE_HINTS:
-        if re.search(ar_pat, raw_umsg):
-            _push_token(en_kw, min_len=3)
-    for core_hex in hex_cores:
-        if len(tokens) < 18:
-            _push_token(core_hex, min_len=6)
-    tokens = tokens[:18]
-
-    # 2a. Prioritize searching keyword tokens inside attach_file first (reaches line 5000+ immediately in 3 MB files)
-    if attach_file and tokens and is_safe_path(folder, attach_file) and not _is_sensitive_env_file(attach_file):
-        att_fp = os.path.join(folder, attach_file)
-        if not os.path.islink(att_fp) and os.path.isfile(att_fp):
+        for fname in sorted(files):
+            fp = os.path.join(root, fname)
+            if os.path.islink(fp):
+                continue
+            rel = os.path.relpath(fp, folder).replace("\\", "/")
+            if rel == "bot_log.txt" or _is_protected_agent_file(rel) or not is_safe_path(folder, rel):
+                continue
+            total_entries += 1
+            if len(entries) >= max_entries:
+                continue
             try:
-                if os.path.getsize(att_fp) <= 3 * 1024 * 1024:
-                    non_self = [
-                        t for t in tokens
-                        if t.lower() not in {attach_file.lower(), os.path.basename(attach_file).lower()}
-                    ]
-                    if non_self:
-                        non_self_low = [t.lower() for t in non_self]
-                        att_hits: dict[int, list[int]] = {}
-                        with open(att_fp, "r", encoding="utf-8", errors="replace") as af:
-                            for ln_no, line_txt in enumerate(af, 1):
-                                low_line = line_txt.lower()
-                                for t_idx, t_low in enumerate(non_self_low):
-                                    if t_low in low_line:
-                                        prev_lns = att_hits.setdefault(t_idx, [])
-                                        if len(prev_lns) < 3 and (not prev_lns or (ln_no - prev_lns[-1]) > 25):
-                                            prev_lns.append(ln_no)
-                        for t_idx in sorted(att_hits):
-                            for ln_no in att_hits[t_idx]:
-                                _add_window(attach_file, ln_no, f"attach_kw:{non_self[t_idx]}")
-                                if len(windows) >= 3:
-                                    return windows
+                fsize = os.path.getsize(fp)
             except OSError:
-                pass
-
-    # 2b. Direct mentioned relative file paths (e.g. "commands/ping.js", "cogs/tickets.py")
-    for cand in file_candidates[:12]:
-        if len(windows) >= 3:
-            return windows
-        _, ext = os.path.splitext(cand.lower())
-        if ext in _CHAT_SEARCH_EXTENSIONS and cand != os.path.basename(cand) or (
-            ext in _CHAT_SEARCH_EXTENSIONS and os.path.isfile(os.path.join(folder, cand))
-        ):
-            _add_window(cand, 26, "mentioned_file")
-
-    # 2c. Walk project files (including cogs/, commands/, events/, utils/) up to 3 MB per file, prioritized by token rank
-    if tokens or file_candidates:
-        cand_lower = {c.lower() for c in file_candidates[:12]}
-        tokens_low = [t.lower() for t in tokens]
-        scored_hits: list[tuple[int, int, str, int, str]] = []
-        file_order = 0
-        budget_exhausted = False
-        for root, dirs, files in os.walk(folder, followlinks=False):
-            if budget_exhausted:
-                break
-            dirs[:] = [
-                d for d in sorted(dirs)
-                if d not in _EXCLUDED_PROJECT_DIRS and not os.path.islink(os.path.join(root, d))
-            ]
-            for fname in sorted(files):
-                if (time.monotonic() - started) > time_cap:
-                    budget_exhausted = True
-                    break
-                _, ext = os.path.splitext(fname.lower())
-                if ext not in _CHAT_SEARCH_EXTENSIONS or fname in _CHAT_SKIP_FILES:
-                    continue
-                fp = os.path.join(root, fname)
-                if os.path.islink(fp):
-                    continue
-                rel = os.path.relpath(fp, folder).replace("\\", "/")
-                if not is_safe_path(folder, rel) or _is_sensitive_env_file(rel) or rel == BACKUP_FILENAME:
-                    continue
-                file_order += 1
-                is_mentioned = rel.lower() in cand_lower or fname.lower() in cand_lower
-                matched_in_file = False
-                if tokens_low:
-                    try:
-                        if os.path.getsize(fp) <= 3 * 1024 * 1024:
-                            per_tok_lns: dict[int, list[int]] = {}
-                            with open(fp, "r", encoding="utf-8", errors="replace") as cf:
-                                for ln_no, line_txt in enumerate(cf, 1):
-                                    low_line = line_txt.lower()
-                                    for t_idx, t_low in enumerate(tokens_low):
-                                        if t_low in low_line:
-                                            prev_lns = per_tok_lns.setdefault(t_idx, [])
-                                            if len(prev_lns) < 3 and (not prev_lns or (ln_no - prev_lns[-1]) > 25):
-                                                prev_lns.append(ln_no)
-                            for t_idx, lns in per_tok_lns.items():
-                                matched_in_file = True
-                                rank_boost = -1 if is_mentioned else 0
-                                for ln_no in lns:
-                                    scored_hits.append((rank_boost, t_idx, rel, ln_no, f"token:{tokens[t_idx]}"))
-                    except OSError:
-                        pass
-                if is_mentioned and not matched_in_file:
-                    _add_window(rel, 26, "mentioned_file")
-                    if len(windows) >= 3:
-                        return windows
-
-        scored_hits.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-        for _, _, rel, ln_no, reason in scored_hits:
-            _add_window(rel, ln_no, reason)
-            if len(windows) >= 3:
-                return windows
-
-    # 3. Fallback: top of the entrypoint (only when the user wants an edit and nothing matched)
-    if not windows and include_main_fallback:
-        main_file = detect_main_file(folder)
-        if main_file:
-            _add_window(main_file, 26, "main_file")
-
-    return windows
-
-
-def _build_patch_retry_feedback(
-    folder: str,
-    p_file: str,
-    p_old: str,
-    p_new: str,
-    p_focus: int | None,
-    verify_err: str,
-) -> str:
-    """Build targeted self-correction feedback with actual file lines and cross-file matches."""
-    parts = [
-        "PROPOSED PATCH FAILED VERIFICATION:",
-        f"Target file: {p_file}",
-        f"Verification error: {verify_err}",
-    ]
-
-    cleaned = p_file.strip().replace("\\", "/")
-    fpath = os.path.join(folder, cleaned) if cleaned else ""
-    if cleaned and is_safe_path(folder, cleaned) and not _is_sensitive_env_file(cleaned) and os.path.isfile(fpath):
-        try:
-            with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-                file_text = f.read()
-
-            if isinstance(p_new, str) and p_new.strip() and p_new.strip() in file_text:
-                parts.append(
-                    f"NOTE: The proposed new_code snippet already exists in {cleaned}. "
-                    "Check if the target value is already updated here or actually defined in another file."
-                )
-
-            anchor_line: int | None = None
-            if p_focus is not None:
-                try:
-                    anchor_line = max(1, int(p_focus))
-                except (TypeError, ValueError):
-                    anchor_line = None
-
-            if anchor_line is None and isinstance(p_old, str):
-                candidate_lines = [ln.strip() for ln in p_old.splitlines() if len(ln.strip()) >= 5]
-                if candidate_lines:
-                    probe = max(candidate_lines, key=len).lower()
-                    for idx, raw_ln in enumerate(file_text.splitlines(), 1):
-                        if probe in raw_ln.lower():
-                            anchor_line = idx
-                            break
-
-            if anchor_line is not None:
-                s_ln, e_ln, snippet = _read_numbered_window(fpath, max(1, anchor_line - 35), anchor_line + 35)
-                if snippet:
-                    parts.append(
-                        f"ACTUAL LINES IN {cleaned} (lines {s_ln}-{e_ln}):\n{_redact_secrets_text(snippet[:3200])}"
-                    )
+                continue
+            size_str = _format_compact_bytes(fsize)
+            if fsize > _AGENT_MAX_FILE_BYTES:
+                entries.append(f"{rel} ({size_str}, >3MB skipped)")
+            elif _is_binary_file_fast(fp, fname):
+                entries.append(f"{rel} ({size_str}, binary)")
             else:
-                outline, total = _build_file_outline(fpath, max_entries=65)
-                if total > 120 and outline:
-                    parts.append(f"OUTLINE OF {cleaned} ({total} lines):\n{outline[:3200]}")
-                else:
-                    s_ln, e_ln, snippet = _read_numbered_window(fpath, 1, 80)
-                    if snippet:
-                        parts.append(f"ACTUAL LINES IN {cleaned} (lines {s_ln}-{e_ln}):\n{_redact_secrets_text(snippet[:3200])}")
+                line_cnt = 0
+                try:
+                    with open(fp, "r", encoding="utf-8", errors="replace") as tf:
+                        for _ in tf:
+                            line_cnt += 1
+                    entries.append(f"{rel} ({size_str}, {line_cnt} lines)")
+                except OSError:
+                    entries.append(f"{rel} ({size_str})")
+
+    if not entries:
+        return "(empty directory)"
+    if total_entries > max_entries:
+        entries.append(f"... (+{total_entries - max_entries} more entries; pass subdir to narrow)")
+    return "\n".join(entries)
+
+
+def _tool_search_code(folder: str, query: object, file_glob: object = "") -> str:
+    if not isinstance(query, str) or not query.strip():
+        return "Error: query must be a non-empty string."
+    needle = query.strip().lower()
+    glob_pat = (file_glob if isinstance(file_glob, str) else "").strip().replace("\\", "/")
+    while glob_pat.startswith("./"):
+        glob_pat = glob_pat[2:]
+    glob_low = glob_pat.lower()
+
+    primary_files: list[tuple[str, str, str]] = []
+    deferred_lockfiles: list[tuple[str, str, str]] = []
+
+    for root, dirs, files in os.walk(folder, followlinks=False):
+        dirs[:] = [
+            d
+            for d in sorted(dirs)
+            if d not in _AGENT_EXCLUDED_DIRS and not os.path.islink(os.path.join(root, d))
+        ]
+        for fname in sorted(files):
+            fp = os.path.join(root, fname)
+            if os.path.islink(fp):
+                continue
+            rel = os.path.relpath(fp, folder).replace("\\", "/")
+            if rel == "bot_log.txt" or _is_protected_agent_file(rel) or not is_safe_path(folder, rel):
+                continue
+            if glob_low and not (
+                fnmatch.fnmatch(rel.lower(), glob_low) or fnmatch.fnmatch(fname.lower(), glob_low)
+            ):
+                continue
+            try:
+                if os.path.getsize(fp) > _AGENT_MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            if _is_binary_file_fast(fp, fname):
+                continue
+            if fname.lower() in _AGENT_LOCKFILES:
+                deferred_lockfiles.append((fp, rel, fname))
+            else:
+                primary_files.append((fp, rel, fname))
+
+    hits: list[str] = []
+    for fp, rel, _fname in primary_files + deferred_lockfiles:
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as tf:
+                for line_no, raw_line in enumerate(tf, 1):
+                    if needle in raw_line.lower():
+                        snippet = _redact_secrets_text(raw_line.strip())[:160]
+                        hits.append(f"{rel}:{line_no}: {snippet}")
+                        if len(hits) >= _AGENT_SEARCH_MAX_HITS:
+                            return "\n".join(hits)
         except OSError:
-            pass
-
-    # Search other project files for the key token from old_code / new_code (in case the target lives elsewhere)
-    probe_tokens: list[str] = []
-    for raw_src in (p_old, p_new):
-        if not isinstance(raw_src, str):
             continue
-        for ln in raw_src.splitlines():
-            st = ln.strip()
-            if 6 <= len(st) <= 80 and st not in probe_tokens:
-                probe_tokens.append(st)
-                break
-        for m in re.finditer(r"['\"]([A-Za-z0-9_.\-/#:]{4,60})['\"]", raw_src):
-            val = m.group(1)
-            if val not in probe_tokens:
-                probe_tokens.append(val)
-    other_hits: list[str] = []
-    for q in probe_tokens[:2]:
-        res_txt = search_in_project(folder, q)
-        if res_txt and not res_txt.startswith("No matches found"):
-            for hit_ln in res_txt.splitlines():
-                if not hit_ln.startswith(f"{cleaned}:") and hit_ln not in other_hits:
-                    other_hits.append(hit_ln)
-                    if len(other_hits) >= 10:
-                        break
-        if len(other_hits) >= 10:
-            break
-    if other_hits:
-        parts.append("MATCHES IN OTHER PROJECT FILES:\n" + _redact_secrets_text("\n".join(other_hits)))
 
-    parts.append(
-        "Return a corrected action='final' plain JSON object with exact raw old_code (copy verbatim from ACTUAL LINES "
-        "above WITHOUT 'NNN | ' prefixes) and valid syntax, OR downgrade to mode='chat' with patch=null and explain clearly in Arabic without emojis."
+    if not hits:
+        suffix = f" (file_glob='{glob_pat}')" if glob_pat else ""
+        return f"No matches found for '{query.strip()}'{suffix}."
+    return "\n".join(hits)
+
+
+def _tool_read_lines(folder: str, path: object, start_line: object = 1, end_line: object = 120) -> str:
+    cleaned = _normalize_rel_agent_path(path)
+    if not cleaned:
+        return "Error: path is required."
+    if cleaned.startswith("/") or not is_safe_path(folder, cleaned):
+        return "Access denied: path escapes workspace."
+    if _is_protected_agent_file(cleaned):
+        return "Access denied: protected secret or internal file."
+    if any(part in _AGENT_EXCLUDED_DIRS for part in cleaned.split("/")):
+        return "Access denied: excluded directory."
+
+    fpath = os.path.join(folder, cleaned)
+    if os.path.islink(fpath) or not os.path.isfile(fpath):
+        return f"Error: file not found: {cleaned}"
+
+    try:
+        fsize = os.path.getsize(fpath)
+    except OSError as exc:
+        return f"Error reading {cleaned}: {exc}"
+    if fsize > _AGENT_MAX_FILE_BYTES:
+        return f"Error: {cleaned} exceeds 3 MB size limit ({_format_compact_bytes(fsize)})."
+    if _is_binary_file_fast(fpath, os.path.basename(cleaned)):
+        return f"Error: {cleaned} is a binary file and cannot be read as text."
+
+    try:
+        s_line = max(1, int(start_line))
+    except (TypeError, ValueError):
+        s_line = 1
+    try:
+        e_line = int(end_line)
+    except (TypeError, ValueError):
+        e_line = s_line + _AGENT_READ_MAX_LINES - 1
+    if e_line < s_line:
+        e_line = s_line
+    e_line = min(e_line, s_line + _AGENT_READ_MAX_LINES - 1)
+
+    out_lines: list[str] = []
+    total_lines = 0
+    actual_end = s_line - 1
+    try:
+        with open(fpath, "r", encoding="utf-8", errors="replace") as tf:
+            for idx, raw in enumerate(tf, 1):
+                total_lines = idx
+                if s_line <= idx <= e_line:
+                    text_ln = raw.rstrip("\r\n")
+                    if len(text_ln) > 500:
+                        text_ln = text_ln[:500] + " ... [line truncated]"
+                    out_lines.append(f"{idx:4d} | {text_ln}")
+                    actual_end = idx
+    except OSError as exc:
+        return f"Error reading {cleaned}: {exc}"
+
+    if not out_lines:
+        return f"[{cleaned}] No lines in range {s_line}-{e_line} (file has {total_lines} lines)."
+    body = _redact_secrets_text("\n".join(out_lines))
+    return f"[{cleaned} lines {s_line}-{actual_end} of {total_lines}]\n{body}"
+
+
+def _find_surrounding_context_for_failed_patch(fpath: str, old_code: str) -> str:
+    """Locate the closest real numbered lines in fpath when propose_edit fails verification."""
+    try:
+        if os.path.getsize(fpath) > _AGENT_MAX_FILE_BYTES:
+            return ""
+        with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+            file_lines = f.read().splitlines()
+    except OSError:
+        return ""
+    if not file_lines:
+        return "(file is empty)"
+
+    total = len(file_lines)
+    raw_candidates: list[str] = []
+    if isinstance(old_code, str):
+        for ln in old_code.splitlines():
+            stripped = re.sub(r"^\s*\d+\s*\|\s?", "", ln).strip()
+            if len(stripped) >= 4:
+                raw_candidates.append(stripped)
+
+    hit_lines: list[int] = []
+    if raw_candidates:
+        probes = sorted(raw_candidates, key=len, reverse=True)[:3]
+        for probe in probes:
+            p_low = probe.lower()
+            for idx, fln in enumerate(file_lines, 1):
+                if p_low in fln.lower():
+                    if all(abs(idx - prev) > 15 for prev in hit_lines):
+                        hit_lines.append(idx)
+                    if len(hit_lines) >= 2:
+                        break
+            if hit_lines:
+                break
+
+    if not hit_lines and isinstance(old_code, str):
+        toks = sorted(
+            {t.lower() for t in re.findall(r"[\w\u0600-\u06FF]{4,}", old_code) if not t.isdigit()},
+            key=len,
+            reverse=True,
+        )[:8]
+        if toks:
+            scored_lns: list[tuple[int, int]] = []
+            for idx, fln in enumerate(file_lines, 1):
+                fl_low = fln.lower()
+                score = sum(len(t) for t in toks if t in fl_low)
+                if score > 0:
+                    scored_lns.append((score, idx))
+            for _score, idx in sorted(scored_lns, key=lambda item: (-item[0], item[1])):
+                if all(abs(idx - prev) > 15 for prev in hit_lines):
+                    hit_lines.append(idx)
+                if len(hit_lines) >= 2:
+                    break
+
+    if not hit_lines:
+        end_cap = min(total, 50)
+        numbered = [f"{i:4d} | {file_lines[i - 1][:300]}" for i in range(1, end_cap + 1)]
+        return (
+            f"No lines matched old_code; showing lines 1-{end_cap} of {total} "
+            f"(use search_code/read_lines to inspect further):\n"
+            + _redact_secrets_text("\n".join(numbered))[:2400]
+        )
+
+    blocks: list[str] = []
+    for center in hit_lines[:2]:
+        s_i = max(1, center - 18)
+        e_i = min(total, center + 18)
+        chunk = "\n".join(f"{i:4d} | {file_lines[i - 1][:300]}" for i in range(s_i, e_i + 1))
+        blocks.append(f"[Real file lines {s_i}-{e_i} of {total}]\n{chunk}")
+    return _redact_secrets_text("\n\n".join(blocks))[:2600]
+
+
+def _tool_propose_edit(
+    folder: str,
+    verified_state: dict,
+    file: object,
+    old_code: object,
+    new_code: object,
+    summary_ar: object = "",
+) -> str:
+    cleaned = _normalize_rel_agent_path(file)
+    if not cleaned:
+        return json.dumps(
+            {"status": "verification_failed", "error": "Missing target file path."},
+            ensure_ascii=False,
+        )
+    if cleaned.startswith("/") or not is_safe_path(folder, cleaned):
+        return json.dumps(
+            {"status": "verification_failed", "file": cleaned, "error": "Access denied: path escapes workspace."},
+            ensure_ascii=False,
+        )
+    if _is_protected_agent_file(cleaned) or any(part in _AGENT_EXCLUDED_DIRS for part in cleaned.split("/")):
+        return json.dumps(
+            {"status": "verification_failed", "file": cleaned, "error": "Access denied: protected or excluded file."},
+            ensure_ascii=False,
+        )
+
+    fpath = os.path.join(folder, cleaned)
+    if os.path.islink(fpath) or not os.path.isfile(fpath):
+        return json.dumps(
+            {"status": "verification_failed", "file": cleaned, "error": f"Target file does not exist: {cleaned}"},
+            ensure_ascii=False,
+        )
+    try:
+        fsize = os.path.getsize(fpath)
+    except OSError as exc:
+        return json.dumps(
+            {"status": "verification_failed", "file": cleaned, "error": f"Cannot stat {cleaned}: {exc}"},
+            ensure_ascii=False,
+        )
+    if fsize > _AGENT_MAX_FILE_BYTES:
+        return json.dumps(
+            {"status": "verification_failed", "file": cleaned, "error": f"{cleaned} exceeds 3 MB size limit."},
+            ensure_ascii=False,
+        )
+
+    old_str = old_code if isinstance(old_code, str) else ""
+    new_str = new_code if isinstance(new_code, str) else ""
+    resolved: dict[str, str] = {}
+    ok, verify_err = verify_proposed_patch(
+        folder,
+        cleaned,
+        old_str,
+        new_str,
+        resolved_out=resolved,
     )
-    return "\n\n".join(parts)
+    if ok:
+        verified_state["patch"] = {
+            "file": cleaned,
+            "old_code": resolved.get("old_code", old_str),
+            "new_code": resolved.get("new_code", new_str),
+        }
+        verified_state["summary_ar"] = str(summary_ar or "").strip()
+        return json.dumps(
+            {
+                "status": "verified_ready",
+                "file": cleaned,
+                "message": "Patch verified and attached to UI diff card.",
+            },
+            ensure_ascii=False,
+        )
+
+    surrounding = _find_surrounding_context_for_failed_patch(fpath, old_str)
+    payload: dict[str, object] = {
+        "status": "verification_failed",
+        "file": cleaned,
+        "error": verify_err,
+        "hint": "Copy old_code verbatim from the raw source lines (do NOT include 'NNN | ' line numbers) with enough surrounding lines to be unique.",
+    }
+    if surrounding:
+        payload["surrounding_real_lines"] = surrounding
+    return json.dumps(payload, ensure_ascii=False)
+
+
+_CHAT_AGENT_TOOLS: list[dict[str, object]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List files and subdirectories with sizes and line counts inside the bot workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subdir": {
+                        "type": "string",
+                        "description": "Optional relative subdirectory path (leave '' for workspace root).",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_code",
+            "description": "Case-insensitive literal substring search across workspace text files (returns up to 25 'path:line: snippet' matches).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Exact substring, symbol, command, key, or message to search for.",
+                    },
+                    "file_glob": {
+                        "type": "string",
+                        "description": "Optional glob filter (e.g. '*.py', '*.js', 'cogs/*', 'config.json').",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_lines",
+            "description": "Read numbered lines from a workspace text file (hard-capped at 120 lines per call).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path inside the workspace.",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "1-based start line number.",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "1-based end line number (inclusive, max 120 lines per call).",
+                    },
+                },
+                "required": ["path", "start_line", "end_line"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_edit",
+            "description": (
+                "Verify an exact code edit (uniqueness + syntax check via py_compile / node --check / JSON parse) "
+                "and attach it to the UI diff card. old_code must match raw file text verbatim without line numbers."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Relative path of the file to modify.",
+                    },
+                    "old_code": {
+                        "type": "string",
+                        "description": "Exact existing raw code lines to replace (NO 'NNN | ' line-number prefixes).",
+                    },
+                    "new_code": {
+                        "type": "string",
+                        "description": "Replacement raw code lines.",
+                    },
+                    "summary_ar": {
+                        "type": "string",
+                        "description": "Brief Arabic summary of the change.",
+                    },
+                },
+                "required": ["file", "old_code", "new_code", "summary_ar"],
+            },
+        },
+    },
+]
 
 
 def _build_ai_chat_system_prompt() -> str:
     return (
-        "أنت \"مساعد هوستي\" (Hosty AI Assistant): مساعد تقني ذكي ومرن متخصص في تطوير واستضافة بوتات ديسكورد على منصة هوستي (Hosty).\n"
-        "Return ONLY a plain JSON object. Never emit native function/tool calls.\n"
-        "STRICT RULES:\n"
-        "1. الفهم واللغة: افهم العربية الطبيعية بكل لهجاتها (المصرية والخليجية والشامية) والعربيزي والمزج مع الإنجليزية. "
-        "اكتب ردوداً عربية واضحة ومفيدة وطبيعية وبدون أي إيموجي نهائياً (ZERO emojis).\n"
-        "2. التركيز الصارم ومنع الهلوسة: أجب فقط على ما سأل عنه المستخدم بدقة واختصار. "
-        "لا تتحدث إطلاقاً عن أكواد غير متعلقة بسؤال المستخدم في أعلى الملف (مثل clientReady مقابل ready أو تحذيرات لم يسأل عنها المستخدم). "
-        "لا تخترع أبداً أسماء ملفات غير موجودة — اذكر فقط الملفات الموجودة فعلياً في PROJECT FILE TREE أو FILE OUTLINE أو نتائج الفحص.\n"
-        "3. النطاق: ساعد بأقصى قدر ممكن في أي مهمة تخص البوت وهوستي فقط: تشخيص الأعطال وأخطاء السجلات، "
-        "المشاكل غير البرمجية (صلاحيات Intents الناقصة في Discord Developer Portal، صلاحيات السيرفر، Secrets ناقصة، مكتبات ناقصة في package.json/requirements.txt)، "
-        "شرح أي ملف أو أمر أو حدث في البوت، التعديلات الموجّهة (أيديهات، رسائل، إمبيدات، ألوان، صلاحيات، بريفكس، تعديل منطق، أو إضافة أمر/ميزة صغيرة)، "
-        "وإرشاد المستخدم خطوة بخطوة إذا كان الطلب أكبر من باتش واحد (مثل بناء نظام ضخم متعدد الملفات من الصفر). "
-        "ارفض بجملة عربية قصيرة ومهذبة فقط الأسئلة غير المتعلقة إطلاقاً بالبوت (واجبات دراسية، دردشة عامة)، وأرجع mode='chat' و patch=null.\n"
-        "4. الدليل أولاً والملفات الكبيرة والجانبية (ممنوع الاستسلام): اعتمد على السياق المرفق (شجرة الملفات، package.json/requirements.txt، config.json/settings.json، "
-        "[FILE OUTLINE] للملفات الكبيرة التي تتجاوز 120 سطراً لمعرفة أرقام أسطر كل أمر ودالة حتى السطر 5000+، السجلات، ومقاطع [PRE-SEARCHED CODE WINDOWS]). "
-        "ممنوع منعاً باتاً قول \"معرفش\" أو \"لا أعلم\" أو الاستسلام عندما لا يكون الكود ظاهراً في السياق الأولي — استخدم فوراً search_in_files ثم read_file(path, start_line, end_line) بنطاق أسطر ضيق للوصول لأي سطر (حتى 5000+) أو أي ملف جانبي (cogs/, commands/, events/, utils/). "
-        "اكتب كوداً متوافقاً مع إصدارات المكتبات الظاهرة فقط. لا تخمّن.\n"
-        "5. البروتوكول التفاعلي:\n"
-        "   - عندما يطلب المستخدم صراحةً تعديل أو إصلاح أو إضافة أو تغيير شيء (بالفصحى أو بالعامية، مثل: \"ضيف أمر\"، \"غيّر اللون\"، \"عدل الرسالة\"، \"جهّز لي إصلاح الكود\"): "
-        "ممنوع منعاً باتاً أن ترجع mode='choice' أو تكتب \"سأقوم بقراءة الكود\". "
-        "إذا كان الكود المستهدف موجوداً في السياق فأرجع فوراً mode='diff' مع patch حقيقي. "
-        "وإذا لم يكن موجوداً (أو كان في سطر بعيد أو ملف جانبي) فاستخدم search_in_files ثم read_file(path, start_line, end_line) بنطاق الأسطر الدقيق للوصول إليه ثم أرجع mode='diff' مع patch صالح. "
-        "إذا كان السبب ملفاً/مورداً خارجياً مفقوداً أو Secret أو صلاحية فأرجع mode='chat' يشرح الخطوات بوضوح (أو اقترح حماية دفاعية مثل fs.existsSync / os.path.exists / try-catch).\n"
-        "   - ممنوع منعاً باتاً الادعاء بأنه \"تم تعديل الكود\" (أو \"قمت بتعديل الملف\") عندما يكون patch=null — التعديلات لا تحدث إلا عند إرجاع mode='diff' مع patch صالح غير فارغ.\n"
-        "   - استخدم mode='choice' فقط عندما يسأل المستخدم عن مشكلة أو خطأ دون أن يحدد هل يريد شرحاً أم تعديلاً للكود: اشرح السبب ثم اسأله ماذا يفضل.\n"
-        "   - في mode='diff': old_code نص خام مطابق حرفياً لما في الملف (بدون أرقام الأسطر) ومحدد بما يكفي ليكون فريداً، مع focus_line، وnew_code هو الكود المصحح فقط.\n"
-        "   - للشرح والأسئلة العامة عن البوت والإرشاد خطوة بخطوة: mode='chat' و patch=null.\n"
-        "6. الأمان: ممنوع قراءة أو تعديل ملفات .env أو أي ملفات أسرار أو كشف قيم التوكنات. اذكر أسماء المتغيرات فقط.\n"
-        "7. التشخيص الجذري أولاً: إذا فحصت كود القراءة أو العرض (مثل أمر عرض القائمة أو db.get) ووجدته سليماً بالفعل، ممنوع وضع ترقيع سطحي (مثل || []). ابحث فوراً بـ search_in_files عن مكان الكتابة والحفظ أو الأمر المرتبط (مثل db.set أو db.push أو المفتاح المشترك أو أمر الإضافة) واقرأه بـ read_file لتصل لجذر المشكلة الحقيقي وتصلحه من الأصل.\n\n"
-        "RESPONSE PROTOCOL (Return STRICT JSON ONLY, matching one of):\n"
-        '- Read file lines (max 200): {"action": "inspect", "op": "read_file", "path": "relative/path", "start_line": 1, "end_line": 120}\n'
-        '- Search project text: {"action": "inspect", "op": "search_in_files", "query": "keyword_id_command_or_phrase"}\n'
-        '- Final reply: {"action": "final", "reply": "رد عربي واضح بدون إيموجي", "mode": "chat|choice|diff", "patch": null | {"file": "relative/path", "old_code": "exact raw code", "new_code": "fixed raw code", "focus_line": 1}}\n'
+        "You are Hosty AI Assistant (مساعد هوستي), an expert software & bot engineering agent on the Hosty platform.\n"
+        "RULES:\n"
+        "1. Language: Always reply to the user in clear, natural Arabic matching their tone/dialect, without emojis.\n"
+        "2. Evidence & Root-Cause First: No source code is preloaded. Never guess, invent filenames/line numbers, or say 'لا أعلم / معرفش' without checking. "
+        "Use `list_files`, `search_code`, and `read_lines` across any language or directory structure to inspect actual code and trace the true root cause "
+        "(e.g., trace both read and write/save paths rather than applying superficial bandages).\n"
+        "3. Proposing Edits (`propose_edit`): Whenever the user asks to fix, edit, add, or change code — or once you confirm a concrete code bug fix — "
+        "read the exact target lines with `read_lines` first, then call `propose_edit(file, old_code, new_code, summary_ar)` with verbatim raw `old_code` "
+        "(never include `NNN | ` line numbers). If `propose_edit` returns `verification_failed`, use `surrounding_real_lines` and `error` to self-correct immediately.\n"
+        "4. Truthfulness & Security: NEVER claim code was edited or a patch is ready unless `propose_edit` returned `verified_ready` in this turn "
+        "(the user applies the verified diff from the UI card). Never read or expose `.env` or secret values; refer only to variable names. "
+        "Politely decline requests completely unrelated to the hosted project."
     )
 
 
-def _run_ai_chat_loop(
+def _build_lightweight_chat_context(
     folder: str,
     bot_key: str,
-    user_message: str,
-    history: list[dict[str, str]],
     include_logs: bool,
-    attach_file: str,
-    attached_content: str,
-    budget: float = _CHAT_TOTAL_BUDGET_SECONDS,
-) -> tuple[dict | None, dict]:
-    t0 = time.monotonic()
-    deadline = t0 + float(budget)
-    meta: dict = {
-        "provider": "none",
-        "error": "",
-        "llm_calls": 0,
-        "prompt_tokens": 0,
-        "completion_tokens": 0,
-        "neurons_raw": 0.0,
-        "neurons_used": 0,
-    }
-    active_cf_models = _CHAT_CF_MODELS
-
-    def time_left() -> float:
-        return deadline - time.monotonic()
-
-    def llm(msgs: list[dict[str, str]], cap: int, plain: bool = True) -> dict | None:
-        meta["llm_calls"] += 1
-        diag: dict = {}
-        out = _call_llm_json(
-            remaining_budget=max(3.0, time_left()),
-            messages=msgs,
-            max_completion_tokens=cap,
-            cf_models=active_cf_models,
-            allow_plain_text_fallback=plain,
-            cf_timeout_cap=_CHAT_CF_TIMEOUT,
-            fallback_timeout_cap=_CHAT_FALLBACK_TIMEOUT,
-            diag=diag,
-        )
-        if diag.get("provider"):
-            meta["provider"] = diag["provider"]
-        if out is not None:
-            meta["prompt_tokens"] += int(diag.get("prompt_tokens", 0))
-            meta["completion_tokens"] += int(diag.get("completion_tokens", 0))
-            meta["neurons_raw"] += float(diag.get("neurons_raw", diag.get("neurons_used", 0)))
-            meta["neurons_used"] = int(round(meta["neurons_raw"]))
-        else:
-            meta["error"] = "; ".join(diag.get("errors", []))[:300] or "no AI provider responded"
-        return out
-
+    attach_file: str = "",
+) -> str:
+    """Build a compact ~400-600 token workspace summary with zero pre-stuffed source code."""
     with PROCS_LOCK:
         proc = RUNNING_PROCS.get(bot_key)
         secret_keys = sorted(str(k) for k in BOT_SECRETS.get(bot_key, {}).keys())
@@ -3218,319 +3068,490 @@ def _run_ai_chat_loop(
         is_running = False
         exit_code = last_rc
 
+    log_tail = ""
+    log_path = os.path.join(folder, "bot_log.txt")
+    if os.path.isfile(log_path) and not os.path.islink(log_path):
+        try:
+            raw_log = read_log_tail(log_path, 3500)
+            if exit_code is None and not is_running and raw_log:
+                m_exit = re.findall(r"\[Hosty V2\] Process exited with code (-?\d+)", raw_log)
+                if m_exit:
+                    try:
+                        exit_code = int(m_exit[-1])
+                    except ValueError:
+                        pass
+            if include_logs and raw_log:
+                log_tail = _redact_secrets_text(raw_log[-1500:])
+        except Exception:
+            log_tail = ""
+
     env_file_keys: list[str] = []
     env_path = os.path.join(folder, ".env")
     if is_safe_path(folder, ".env") and os.path.isfile(env_path) and not os.path.islink(env_path):
         env_file_keys = _extract_env_key_names(env_path)
 
-    # a) Compact file tree (<= 40 safe paths)
-    file_tree, total_files = _list_project_files(folder, limit=40)
-    tree_str = "\n".join(f"- {p}" for p in file_tree) if file_tree else "(empty project)"
-    if total_files > 40:
-        tree_str += f"\n... ({total_files - 40} more files)"
+    # Compact file tree with file sizes (max 45 entries)
+    tree_entries: list[str] = []
+    total_files = 0
+    for root, dirs, files in os.walk(folder, followlinks=False):
+        dirs[:] = [
+            d
+            for d in sorted(dirs)
+            if d not in _AGENT_EXCLUDED_DIRS and not os.path.islink(os.path.join(root, d))
+        ]
+        for fname in sorted(files):
+            fp = os.path.join(root, fname)
+            if os.path.islink(fp):
+                continue
+            rel = os.path.relpath(fp, folder).replace("\\", "/")
+            if rel == "bot_log.txt" or _is_protected_agent_file(rel) or not is_safe_path(folder, rel):
+                continue
+            total_files += 1
+            if len(tree_entries) < 45:
+                try:
+                    sz = _format_compact_bytes(os.path.getsize(fp))
+                except OSError:
+                    sz = "?"
+                tree_entries.append(f"- {rel} ({sz})")
 
-    ctx_parts = [
-        f"RUNTIME STATE:\n- is_running: {is_running}\n- exit_code: {exit_code}\n"
-        f"- configured_secret_keys: {secret_keys}\n- env_file_key_names: {env_file_keys}",
-        f"PROJECT FILE TREE ({total_files} files total):\n{tree_str}",
+    tree_block = "\n".join(tree_entries) if tree_entries else "(empty workspace)"
+    if total_files > 45:
+        tree_block += f"\n... (+{total_files - 45} more files; call list_files to inspect)"
+
+    runtime_lines = [
+        "WORKSPACE SUMMARY:",
+        f"- is_running: {is_running}",
+        f"- exit_code: {exit_code}",
+        f"- configured_secret_keys: {secret_keys}",
+        f"- env_file_key_names: {env_file_keys}",
+    ]
+    if attach_file:
+        runtime_lines.append(f"- user_selected_file_hint: {attach_file} (not preloaded; call read_lines if needed)")
+
+    sections: list[str] = [
+        "\n".join(runtime_lines),
+        f"FILES ({total_files} total):\n{tree_block}",
     ]
 
-    # b) + c) package.json / requirements.txt and config.json / settings.json
-    ctx_parts.extend(_chat_manifest_parts(folder))
-
-    log_tail = ""
-    log_path = os.path.join(folder, "bot_log.txt")
-    if include_logs and os.path.isfile(log_path):
+    # Dependency manifest (package.json or requirements.txt, capped at 1,500 chars)
+    for manifest_name in ("package.json", "requirements.txt"):
+        if not is_safe_path(folder, manifest_name):
+            continue
+        mfp = os.path.join(folder, manifest_name)
+        if os.path.islink(mfp) or not os.path.isfile(mfp):
+            continue
         try:
-            log_tail = read_log_tail(log_path, 1500)
-            if log_tail:
-                ctx_parts.append(f"RECENT BOT LOGS (last 1500 chars):\n{log_tail[-1500:]}")
-        except Exception:
-            log_tail = ""
-
-    # Attach file (or main file outline when large > 120 lines)
-    outlined_file = ""
-    if attach_file and is_safe_path(folder, attach_file) and not _is_sensitive_env_file(attach_file):
-        att_fpath = os.path.join(folder, attach_file)
-        if not os.path.islink(att_fpath) and os.path.isfile(att_fpath):
-            try:
-                outline_txt, total_ln = _build_file_outline(att_fpath, max_entries=65)
-                if total_ln > 120:
-                    outlined_file = attach_file
-                    outline_body = outline_txt or "(no landmark lines matched; use read_file(start_line, end_line))"
-                    ctx_parts.append(
-                        f"[FILE OUTLINE: {attach_file} ({total_ln} lines total; use read_file(start_line, end_line) to inspect any range)]\n"
-                        f"{outline_body}"
-                    )
-                elif attached_content:
-                    ctx_parts.append(
-                        f"ATTACHED FILE ({attach_file}, {total_ln} lines, up to 4000 chars):\n"
-                        f"{_redact_secrets_text(attached_content[:4000])}"
-                    )
-            except OSError:
-                if attached_content:
-                    ctx_parts.append(
-                        f"ATTACHED FILE ({attach_file}, up to 4000 chars):\n"
-                        f"{_redact_secrets_text(attached_content[:4000])}"
-                    )
-        elif attached_content:
-            ctx_parts.append(
-                f"ATTACHED FILE ({attach_file}, up to 4000 chars):\n{_redact_secrets_text(attached_content[:4000])}"
-            )
-    else:
-        main_for_outline = detect_main_file(folder)
-        if (
-            main_for_outline
-            and is_safe_path(folder, main_for_outline)
-            and not _is_sensitive_env_file(main_for_outline)
-        ):
-            mf_path = os.path.join(folder, main_for_outline)
-            if not os.path.islink(mf_path) and os.path.isfile(mf_path):
+            with open(mfp, "r", encoding="utf-8", errors="replace") as mf:
+                raw_manifest = mf.read(65536)
+            if manifest_name == "package.json" and len(raw_manifest) > 1500:
                 try:
-                    outline_txt, total_ln = _build_file_outline(mf_path, max_entries=65)
-                    if total_ln > 120 and outline_txt:
-                        outlined_file = main_for_outline
-                        ctx_parts.append(
-                            f"[FILE OUTLINE: {main_for_outline} ({total_ln} lines total; use read_file(start_line, end_line) to inspect any range)]\n"
-                            f"{outline_txt}"
-                        )
-                except OSError:
+                    pkg = json.loads(raw_manifest)
+                    if isinstance(pkg, dict):
+                        slim = {
+                            k: pkg[k]
+                            for k in ("name", "main", "type", "scripts", "dependencies", "devDependencies")
+                            if k in pkg
+                        }
+                        raw_manifest = json.dumps(slim, ensure_ascii=False, indent=1)
+                except Exception:
                     pass
+            manifest_snippet = _redact_secrets_text(raw_manifest.strip())[:1500]
+            if manifest_snippet:
+                sections.append(f"DEPENDENCY MANIFEST ({manifest_name}, <=1500 chars):\n{manifest_snippet}")
+            break
+        except OSError:
+            continue
 
-    explicit_fix = bool(_EXPLICIT_FIX_RE.search(user_message))
-    want_patch = explicit_fix or bool(_PATCH_INTENT_RE.search(user_message))
-    active_cf_models = _CHAT_PATCH_CF_MODELS if want_patch else _CHAT_CF_MODELS
+    if log_tail:
+        sections.append(f"CONSOLE LOGS (last 1500 chars):\n{log_tail}")
 
-    # d) Local pre-search for line refs / files / errors / symbols (_presearch_chat_context scans 4500-char bot_log.txt locally)
-    presearch_windows = _presearch_chat_context(
-        folder, bot_key, log_tail, history, user_message,
-        attach_file=attach_file, include_main_fallback=want_patch,
+    return "\n\n".join(sections)
+
+
+def _clean_assistant_text(raw_content: object) -> str:
+    if isinstance(raw_content, list):
+        parts: list[str] = []
+        for item in raw_content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text") or ""))
+            elif isinstance(item, str):
+                parts.append(item)
+        text = "\n".join(parts)
+    elif isinstance(raw_content, str):
+        text = raw_content
+    else:
+        return ""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    if re.search(r"</think>", text, flags=re.IGNORECASE):
+        text = re.split(r"</think>", text, flags=re.IGNORECASE)[-1]
+    text = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", text, flags=re.IGNORECASE)
+    return _strip_emojis(text.strip())
+
+
+def _normalize_response_tool_calls(message: dict, round_idx: int) -> list[dict]:
+    """Normalize OpenAI tool_calls (or fallback inline <tool_call> blocks) into canonical OpenAI dicts."""
+    normalized: list[dict] = []
+    raw_tcs = message.get("tool_calls")
+    if isinstance(raw_tcs, list):
+        for idx, tc in enumerate(raw_tcs):
+            if not isinstance(tc, dict):
+                continue
+            fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            fn_name = str(fn_obj.get("name") or tc.get("name") or "").strip()
+            if not fn_name:
+                continue
+            raw_args = fn_obj.get("arguments", tc.get("arguments", "{}"))
+            if isinstance(raw_args, dict):
+                args_dict = raw_args
+                args_json = json.dumps(raw_args, ensure_ascii=False)
+            elif isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args) if raw_args.strip() else {}
+                    args_dict = parsed if isinstance(parsed, dict) else {}
+                except Exception:
+                    extracted = _extract_llm_json(raw_args)
+                    args_dict = extracted if isinstance(extracted, dict) else {}
+                args_json = json.dumps(args_dict, ensure_ascii=False)
+            else:
+                args_dict = {}
+                args_json = "{}"
+            call_id = str(tc.get("id") or f"call_{round_idx}_{idx}").strip()
+            normalized.append({
+                "id": call_id,
+                "type": "function",
+                "function": {"name": fn_name, "arguments": args_json},
+                "_parsed_args": args_dict,
+            })
+
+    if normalized:
+        return normalized
+
+    content_val = message.get("content")
+    if isinstance(content_val, str) and "<tool_call>" in content_val:
+        for idx, match in enumerate(re.finditer(r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>", content_val)):
+            parsed = _extract_llm_json(match.group(1))
+            if not isinstance(parsed, dict):
+                continue
+            fn_name = str(parsed.get("name") or "").strip()
+            if not fn_name:
+                continue
+            raw_args = parsed.get("arguments", {})
+            if isinstance(raw_args, str):
+                args_dict = _extract_llm_json(raw_args) or {}
+            elif isinstance(raw_args, dict):
+                args_dict = raw_args
+            else:
+                args_dict = {}
+            normalized.append({
+                "id": f"call_{round_idx}_{idx}",
+                "type": "function",
+                "function": {"name": fn_name, "arguments": json.dumps(args_dict, ensure_ascii=False)},
+                "_parsed_args": args_dict,
+            })
+
+    return normalized
+
+
+def _call_chat_agent_completion(
+    messages: list[dict],
+    tools: list[dict] | None,
+    remaining_budget: float,
+    round_idx: int,
+    max_tokens: int,
+    meta: dict,
+) -> dict | None:
+    """Call Cloudflare Workers AI /ai/v1/chat/completions with native OpenAI tools (plus OpenAI-compatible fallback)."""
+    started = time.monotonic()
+    budget = max(3.0, float(remaining_budget))
+    errors: list[str] = []
+    prompt_est = "\n".join(str(m.get("content") or "") for m in messages)
+
+    def _left() -> float:
+        return budget - (time.monotonic() - started)
+
+    def _record(provider_name: str, body: dict, completion_repr: str) -> None:
+        pt, ct = _extract_usage_tokens(body, prompt_est, completion_repr)
+        neurons_f = _compute_call_neurons_float(provider_name, pt, ct)
+        meta["llm_calls"] = int(meta.get("llm_calls", 0)) + 1
+        meta["provider"] = provider_name
+        meta["prompt_tokens"] = int(meta.get("prompt_tokens", 0)) + pt
+        meta["completion_tokens"] = int(meta.get("completion_tokens", 0)) + ct
+        meta["neurons_raw"] = float(meta.get("neurons_raw", 0.0)) + neurons_f
+        meta["neurons_used"] = int(round(meta["neurons_raw"]))
+
+    def _parse_chat_body(body: object, provider_name: str) -> dict | None:
+        if not isinstance(body, dict):
+            return None
+        choices = body.get("choices")
+        if not isinstance(choices, list) and isinstance(body.get("result"), dict):
+            choices = body["result"].get("choices")
+        if not isinstance(choices, list) or not choices:
+            return None
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        msg = first.get("message") if isinstance(first.get("message"), dict) else None
+        if not msg:
+            return None
+        tcs = _normalize_response_tool_calls(msg, round_idx)
+        text = _clean_assistant_text(msg.get("content"))
+        if not tcs and not text:
+            return None
+        comp_repr = text + (json.dumps([t["function"] for t in tcs], ensure_ascii=False) if tcs else "")
+        _record(provider_name, body, comp_repr)
+        return {"content": text, "tool_calls": tcs}
+
+    # 1. Primary: Cloudflare Workers AI OpenAI-compatible /ai/v1/chat/completions
+    if CF_ACCOUNT_ID and CF_API_TOKEN:
+        cf_url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
+        for cf_model in _AGENT_CF_MODELS:
+            rem = _left()
+            if rem < 2.5:
+                errors.append("cloudflare: deadline reached")
+                break
+            req_timeout = max(2.5, min(_CHAT_AGENT_HTTP_TIMEOUT, rem))
+            payload: dict[str, object] = {
+                "model": cf_model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": 0.1,
+            }
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+            if cf_model == "@cf/zai-org/glm-4.7-flash":
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            try:
+                res = requests.post(
+                    cf_url,
+                    headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=req_timeout,
+                )
+                if res.status_code == 200:
+                    parsed = _parse_chat_body(res.json(), f"cloudflare:{cf_model}")
+                    if parsed is not None:
+                        return parsed
+                    errors.append(f"cloudflare {cf_model}: empty message")
+                else:
+                    errors.append(f"cloudflare {cf_model}: HTTP {res.status_code}")
+                    logger.warning("CF chat completions %s failed (%s): %s", cf_model, res.status_code, res.text[:240])
+            except Exception as exc:
+                errors.append(f"cloudflare {cf_model}: {type(exc).__name__}")
+                logger.warning("CF chat completions %s exception: %s", cf_model, exc)
+
+    # 2. Optional OpenAI-compatible fallbacks if Cloudflare is unset or unreachable
+    fallback_endpoints: list[tuple[str, str, str, str]] = []
+    if GROQ_API_KEY:
+        fallback_endpoints.append((
+            "groq:openai/gpt-oss-120b",
+            "https://api.groq.com/openai/v1/chat/completions",
+            GROQ_API_KEY,
+            "openai/gpt-oss-120b",
+        ))
+    if OPENAI_API_KEY:
+        fallback_endpoints.append((
+            "openai:gpt-4o-mini",
+            "https://api.openai.com/v1/chat/completions",
+            OPENAI_API_KEY,
+            "gpt-4o-mini",
+        ))
+
+    for prov_label, ep_url, api_key, model_id in fallback_endpoints:
+        rem = _left()
+        if rem < 2.5:
+            break
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0.1,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        try:
+            res = requests.post(
+                ep_url,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=max(2.5, min(12.0, rem)),
+            )
+            if res.ok:
+                parsed = _parse_chat_body(res.json(), prov_label)
+                if parsed is not None:
+                    return parsed
+                errors.append(f"{prov_label}: empty message")
+            else:
+                errors.append(f"{prov_label}: HTTP {res.status_code}")
+        except Exception as exc:
+            errors.append(f"{prov_label}: {type(exc).__name__}")
+
+    meta["error"] = "; ".join(errors)[:300] or "no AI provider responded"
+    return None
+
+
+def _execute_single_agent_tool(folder: str, verified_state: dict, tc: dict) -> str:
+    fn_name = tc["function"]["name"]
+    args = tc.get("_parsed_args") if isinstance(tc.get("_parsed_args"), dict) else {}
+    try:
+        if fn_name == "list_files":
+            out = _tool_list_files(folder, subdir=args.get("subdir", ""))
+        elif fn_name == "search_code":
+            out = _tool_search_code(folder, query=args.get("query", ""), file_glob=args.get("file_glob", ""))
+        elif fn_name == "read_lines":
+            out = _tool_read_lines(
+                folder,
+                path=args.get("path", ""),
+                start_line=args.get("start_line", 1),
+                end_line=args.get("end_line", _AGENT_READ_MAX_LINES),
+            )
+        elif fn_name == "propose_edit":
+            out = _tool_propose_edit(
+                folder,
+                verified_state,
+                file=args.get("file", ""),
+                old_code=args.get("old_code", ""),
+                new_code=args.get("new_code", ""),
+                summary_ar=args.get("summary_ar", ""),
+            )
+        else:
+            out = f"Error: unknown tool '{fn_name}'. Available tools: list_files, search_code, read_lines, propose_edit."
+    except Exception as exc:
+        out = f"Error executing {fn_name}: {exc}"
+    return _redact_secrets_text(str(out))[:6000]
+
+
+def _run_ai_chat_loop(
+    folder: str,
+    bot_key: str,
+    user_message: str,
+    history: list[dict[str, str]],
+    include_logs: bool,
+    attach_file: str = "",
+    attached_content: str = "",  # retained for call-site compatibility; never pre-stuffed
+    budget: float = _CHAT_AGENT_DEADLINE_SECONDS,
+) -> tuple[dict | None, dict]:
+    del attached_content  # never pre-stuff source code before the model calls read_lines
+    deadline = time.monotonic() + float(budget)
+    meta: dict = {
+        "provider": "none",
+        "error": "",
+        "llm_calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "neurons_raw": 0.0,
+        "neurons_used": 0,
+    }
+
+    def time_left() -> float:
+        return deadline - time.monotonic()
+
+    initial_context = _build_lightweight_chat_context(
+        folder=folder,
+        bot_key=bot_key,
+        include_logs=include_logs,
+        attach_file=attach_file,
     )
-    if presearch_windows:
-        pre_blocks = [
-            f"[FILE: {w['file']} (focus line {w['focus_line']}, lines {w['start_line']}-{w['end_line']})]\n{w['snippet']}"
-            for w in presearch_windows
-        ]
-        ctx_parts.append("[PRE-SEARCHED CODE WINDOWS FOR FIX]\n" + "\n\n".join(pre_blocks))
 
-    messages: list[dict[str, str]] = [
+    messages: list[dict] = [
         {"role": "system", "content": _build_ai_chat_system_prompt()},
-        {"role": "user", "content": "\n\n".join(ctx_parts)},
+        {"role": "user", "content": initial_context},
     ]
     for turn in history:
-        messages.append(turn)
+        messages.append({"role": turn["role"], "content": turn["content"]})
     messages.append({"role": "user", "content": user_message})
 
-    tok_cap = 2400 if want_patch else 1400
-    inspect_count = 0
-    max_inspections = 3 if want_patch else 2
-    final_response: dict | None = None
-    inspect_on_last_turn = False
+    verified_state: dict = {"patch": None, "summary_ar": ""}
+    final_reply_text = ""
 
-    for turn_idx in range(max_inspections + 1):
-        if turn_idx > 0 and time_left() < 8.0:
-            meta["error"] = f"time budget exhausted before LLM call #{turn_idx + 1}"
-            return {"reply": _CHAT_HONEST_TIMEOUT_REPLY, "mode": "chat", "patch": None}, meta
-
-        reply = llm(messages, tok_cap)
-        if not reply:
-            return None, meta
-
-        action = str(reply.get("action", "")).strip().lower() or "final"
-        if action == "inspect":
-            if inspect_count < max_inspections:
-                inspect_count += 1
-                op = str(reply.get("op") or reply.get("tool") or "").strip()
-                if op in {"read_file", "read_file_lines"}:
-                    tool_out = read_file_lines(
-                        folder,
-                        reply.get("path", ""),
-                        reply.get("start_line", 1),
-                        reply.get("end_line", 200),
-                    )
-                elif op in {"search_in_files", "search_in_project"}:
-                    tool_out = search_in_project(folder, reply.get("query", ""))
-                elif op == "list_files":
-                    files_list, total = _list_project_files(folder, limit=40)
-                    tool_out = f"Total files: {total}\n" + "\n".join(files_list)
-                else:
-                    tool_out = f"Unknown op '{op}'. Use read_file or search_in_files, or return action='final'."
-                remaining_insp = max_inspections - inspect_count
-                next_step_note = (
-                    f"You have {remaining_insp} inspection{'s' if remaining_insp != 1 else ''} remaining: if you need exact lines from a matched file/line "
-                    "or need to trace the write/save root cause, call action='inspect' with op='read_file' (narrow start_line..end_line) or op='search_in_files', "
-                    "otherwise return action='final' plain JSON now."
-                    if remaining_insp > 0
-                    else (
-                        "No more inspections are allowed. Return action='final' plain JSON now "
-                        "(mode='diff' with a patch if the user asked for an edit)."
-                    )
-                )
-                messages.append({"role": "assistant", "content": json.dumps(reply, ensure_ascii=False)})
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        f"INSPECTION RESULT ({inspect_count}/{max_inspections}):\n{_redact_secrets_text(tool_out[:4500])}\n\n"
-                        f"{next_step_note}"
-                    ),
-                })
-                continue
-            inspect_on_last_turn = True
+    for round_idx in range(MAX_TOOL_ROUNDS + 1):
+        rem = time_left()
+        if rem < 2.8:
+            meta["error"] = f"deadline reached at round {round_idx}"
             break
 
-        final_response = reply
-        break
-
-    reply_text = _extract_reply_text(final_response)
-    raw_patch = final_response.get("patch") if final_response else None
-    mode = str((final_response or {}).get("mode", "chat")).strip().lower()
-    if mode not in {"chat", "choice", "diff"}:
-        mode = "chat"
-    has_patch_dict = isinstance(raw_patch, dict) and bool(raw_patch.get("old_code")) and "new_code" in raw_patch
-    if has_patch_dict and mode != "diff" and want_patch:
-        mode = "diff"
-
-    # Hollow reply / inspect-on-last-turn rescue: one quick plain-text answer, or an honest message
-    if inspect_on_last_turn or (not reply_text and not (mode == "diff" and has_patch_dict)):
-        if time_left() >= 6.0:
-            messages.append({
-                "role": "user",
-                "content": (
-                    "أجب الآن مباشرةً وبالعربية بنص واضح ومفيد (بدون JSON وبدون إيموجي) "
-                    "بناءً على السياق المتاح لديك. لا تطلب فحص ملفات إضافية."
-                ),
-            })
-            rescue = llm(messages, 900)
-            rescue_text = _extract_reply_text(rescue)
-            if rescue_text:
-                return {"reply": rescue_text, "mode": "chat", "patch": None}, meta
-        meta["error"] = meta.get("error") or "empty reply after inspection"
-        return {"reply": _CHAT_HONEST_TIMEOUT_REPLY, "mode": "chat", "patch": None}, meta
-
-    def _can_call_again() -> bool:
-        return meta["llm_calls"] < (max_inspections + 2) and time_left() >= 8.0
-
-    # Anti-loop: explicit edit request must never end on mode="choice" or a "I will read the code" stall
-    if explicit_fix and (mode == "choice" or (mode == "chat" and _STALLING_REPLY_RE.search(reply_text))):
-        if _can_call_again():
-            messages.append({"role": "assistant", "content": json.dumps(final_response, ensure_ascii=False)})
-            messages.append({
-                "role": "user",
-                "content": (
-                    "CRITICAL: The user explicitly requested a code edit/fix. You are FORBIDDEN from returning mode='choice' "
-                    "or saying you will read the code. Using the code already in context (see [PRE-SEARCHED CODE WINDOWS FOR FIX] "
-                    "and the inspection results), immediately return action='final' with EITHER mode='diff' and a concrete patch "
-                    "(or a defensive guard such as fs.existsSync / os.path.exists / try-catch), OR mode='chat' with patch=null "
-                    "explaining clearly if an external missing file/asset/Secret/permission must be fixed instead."
-                ),
-            })
-            nudge = llm(messages, 2400)
-            if nudge:
-                final_response = nudge
-                nudged_text = _extract_reply_text(nudge)
-                if nudged_text:
-                    reply_text = nudged_text
-                raw_patch = nudge.get("patch")
-                has_patch_dict = isinstance(raw_patch, dict) and bool(raw_patch.get("old_code")) and "new_code" in raw_patch
-                mode = str(nudge.get("mode", "chat")).strip().lower()
-                if mode not in {"chat", "choice", "diff"}:
-                    mode = "chat"
-                if has_patch_dict and mode != "diff":
-                    mode = "diff"
-        if mode == "choice":
-            mode = "chat"
-
-    # Anti-hallucination guard: never allow claiming the code was edited when patch is null
-    if not has_patch_dict and _FALSE_EDIT_CLAIM_RE.search(reply_text):
-        if time_left() >= 8.0:
-            messages.append({"role": "assistant", "content": json.dumps(final_response, ensure_ascii=False)})
-            messages.append({
-                "role": "user",
-                "content": (
-                    "CRITICAL: You claimed you modified the code, but patch is null so NOTHING was edited. "
-                    "You MUST immediately return action='final' with mode='diff' and a real patch "
-                    "({file, old_code, new_code, focus_line}) copied verbatim from the file lines in context — "
-                    "or, if you do not have the exact lines yet, explain honestly without claiming you edited anything."
-                ),
-            })
-            claim_retry = llm(messages, 2400)
-            if claim_retry:
-                final_response = claim_retry
-                retried_text = _extract_reply_text(claim_retry)
-                if retried_text:
-                    reply_text = retried_text
-                raw_patch = claim_retry.get("patch")
-                has_patch_dict = isinstance(raw_patch, dict) and bool(raw_patch.get("old_code")) and "new_code" in raw_patch
-                if has_patch_dict:
-                    mode = "diff"
-                else:
-                    retry_mode = str(claim_retry.get("mode", mode)).strip().lower()
-                    mode = retry_mode if retry_mode in {"chat", "choice", "diff"} else "chat"
-        if not has_patch_dict and _FALSE_EDIT_CLAIM_RE.search(reply_text):
-            reply_text = (
-                "ملاحظة: لم يتم تعديل الملف فعلياً بعد — اكتب (عدّل السطر كذا) لتجهيز زر تطبيق التعديل.\n\n"
-                + reply_text
-            )
-
-    if mode == "diff" and has_patch_dict:
-        p_file = str(raw_patch.get("file") or attach_file or detect_main_file(folder) or "").strip().replace("\\", "/")
-        p_old = raw_patch.get("old_code", "")
-        p_new = raw_patch.get("new_code", "")
-        p_focus = raw_patch.get("focus_line", (final_response or {}).get("focus_line"))
-        resolved: dict[str, str] = {}
-        ok, verify_err = verify_proposed_patch(
-            folder, p_file, p_old, p_new, focus_line=p_focus, resolved_out=resolved
+        allow_tools = round_idx < MAX_TOOL_ROUNDS
+        step = _call_chat_agent_completion(
+            messages=messages,
+            tools=_CHAT_AGENT_TOOLS if allow_tools else None,
+            remaining_budget=rem,
+            round_idx=round_idx,
+            max_tokens=1800,
+            meta=meta,
         )
+        if step is None:
+            if round_idx == 0 and verified_state["patch"] is None:
+                return None, meta
+            break
 
-        if not ok and time_left() >= 8.0:
-            messages.append({"role": "assistant", "content": json.dumps(final_response, ensure_ascii=False)})
+        tool_calls = step["tool_calls"] if allow_tools else []
+        if not tool_calls:
+            final_reply_text = step["content"]
+            break
+
+        capped_calls = tool_calls[:6]
+        assistant_msg_tcs = [
+            {
+                "id": tc["id"],
+                "type": "function",
+                "function": tc["function"],
+            }
+            for tc in capped_calls
+        ]
+        messages.append({
+            "role": "assistant",
+            "content": step["content"] or "",
+            "tool_calls": assistant_msg_tcs,
+        })
+
+        # Run multiple read-only tool calls concurrently; run sequentially if propose_edit is present
+        all_readonly = len(capped_calls) > 1 and all(
+            tc["function"]["name"] != "propose_edit" for tc in capped_calls
+        )
+        if all_readonly:
+            with ThreadPoolExecutor(max_workers=min(4, len(capped_calls))) as pool:
+                results = list(
+                    pool.map(lambda tc: _execute_single_agent_tool(folder, verified_state, tc), capped_calls)
+                )
+        else:
+            results = [_execute_single_agent_tool(folder, verified_state, tc) for tc in capped_calls]
+
+        for tc, res_str in zip(capped_calls, results):
             messages.append({
-                "role": "user",
-                "content": _build_patch_retry_feedback(folder, p_file, p_old, p_new, p_focus, verify_err),
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "name": tc["function"]["name"],
+                "content": res_str,
             })
-            retry_reply = llm(messages, 2400)
-            if retry_reply:
-                final_response = retry_reply
-                new_text = _extract_reply_text(retry_reply)
-                if new_text:
-                    reply_text = new_text
-                retry_patch = retry_reply.get("patch")
-                if isinstance(retry_patch, dict) and retry_patch.get("old_code") and "new_code" in retry_patch:
-                    p_file = str(retry_patch.get("file") or p_file).strip().replace("\\", "/")
-                    p_old = retry_patch.get("old_code", "")
-                    p_new = retry_patch.get("new_code", "")
-                    p_focus = retry_patch.get("focus_line", retry_reply.get("focus_line"))
-                    resolved = {}
-                    ok, verify_err = verify_proposed_patch(
-                        folder, p_file, p_old, p_new, focus_line=p_focus, resolved_out=resolved
-                    )
-                else:
-                    ok = False
 
-        if ok:
-            return {
-                "reply": reply_text or "هذا هو التعديل المقترح بعد التحقق من سلامة صياغته.",
-                "mode": "diff",
-                "patch": {
-                    "file": p_file,
-                    "old_code": resolved.get("old_code", p_old),
-                    "new_code": resolved.get("new_code", p_new),
-                },
-            }, meta
+        if step["content"]:
+            final_reply_text = step["content"]
 
-        logger.warning("ai_chat patch downgraded to chat after verification failure: %s", verify_err)
-        meta["error"] = f"patch verification failed: {verify_err}"[:300]
-        note = "\n\n(لم أتمكن من التحقق تلقائياً من سلامة التعديل المقترح، لذلك لم أجهّز باتشاً جاهزاً للتطبيق.)"
+    # Truth-in-UI enforcement: mode='diff' ONLY when propose_edit verified a real patch in this turn
+    verified_patch = verified_state.get("patch")
+    if isinstance(verified_patch, dict) and verified_patch.get("file") and verified_patch.get("old_code"):
+        reply_out = (
+            final_reply_text
+            or verified_state.get("summary_ar")
+            or f"تم التحقق من التعديل على الملف {verified_patch['file']} وتجهيزه في بطاقة المراجعة لتطبيقه."
+        )
         return {
-            "reply": (reply_text + note) if reply_text else "تعذر تجهيز تعديل آمن تلقائياً لهذا الطلب. حدد الملف أو الجزء المطلوب بدقة وأعد المحاولة.",
+            "reply": reply_out,
+            "mode": "diff",
+            "patch": verified_patch,
+        }, meta
+
+    if not final_reply_text:
+        return {
+            "reply": _CHAT_HONEST_TIMEOUT_REPLY,
             "mode": "chat",
             "patch": None,
         }, meta
 
-    if mode == "diff":
-        mode = "chat"
-
-    return {"reply": reply_text, "mode": mode, "patch": None}, meta
+    return {
+        "reply": final_reply_text,
+        "mode": "chat",
+        "patch": None,
+    }, meta
 
 
 @server.route("/api/crash_diagnose", methods=["POST"])
@@ -3595,24 +3616,18 @@ def api_ai_chat():
     include_logs = bool(data.get("include_logs", True))
 
     attach_file = ""
-    attached_content = ""
     raw_attach = data.get("attach_file")
     if raw_attach is not None and str(raw_attach).strip():
         attach_file = str(raw_attach).strip().replace("\\", "/")
         if (
-            _is_sensitive_env_file(attach_file)
-            or os.path.basename(attach_file) == BACKUP_FILENAME
-            or any(part in _EXCLUDED_PROJECT_DIRS for part in attach_file.split("/"))
+            _is_protected_agent_file(attach_file)
+            or any(part in _AGENT_EXCLUDED_DIRS for part in attach_file.split("/"))
             or not is_safe_path(folder, attach_file)
         ):
             return jsonify({"success": False, "error": "Invalid attach_file path"}), 403
         fpath = os.path.join(folder, attach_file)
-        if not os.path.islink(fpath) and os.path.isfile(fpath):
-            try:
-                with open(fpath, "r", encoding="utf-8", errors="replace") as af:
-                    attached_content = af.read(4000)
-            except OSError:
-                attached_content = ""
+        if os.path.islink(fpath) or not os.path.isfile(fpath):
+            attach_file = ""
 
     bot_key = os.path.basename(folder)
     started = time.monotonic()
@@ -3634,7 +3649,6 @@ def api_ai_chat():
             history=sanitized_history,
             include_logs=include_logs,
             attach_file=attach_file,
-            attached_content=attached_content,
         )
     except Exception as exc:  # never let an unexpected error become a 500/504 for the UI
         meta["error"] = f"unexpected {type(exc).__name__}: {exc}"[:300]
