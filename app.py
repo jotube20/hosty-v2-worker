@@ -2529,8 +2529,8 @@ def _strip_emojis(text: str) -> str:
 _CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]  # used by _ai_diagnose_crash_ar
 _AGENT_CF_MODELS = ("@cf/qwen/qwen3-30b-a3b-fp8",)
 MAX_TOOL_ROUNDS = 3
-_CHAT_AGENT_DEADLINE_SECONDS = 35.0
-_CHAT_AGENT_HTTP_TIMEOUT = 15.0
+_CHAT_AGENT_DEADLINE_SECONDS = 52.0
+_CHAT_AGENT_HTTP_TIMEOUT = 25.0
 _AGENT_MAX_FILE_BYTES = 3 * 1024 * 1024  # 3 MB cap per workspace file
 _AGENT_READ_MAX_LINES = 60               # hard cap per read_lines call
 _AGENT_SEARCH_MAX_HITS = 12              # max matches returned by search_code
@@ -2538,7 +2538,7 @@ _AGENT_SEARCH_SNIPPET_CHARS = 100        # max snippet length per search_code ma
 _AGENT_TREE_MAX_ENTRIES = 30             # max file tree entries in initial context
 _AGENT_MAX_TOKENS = 2048                 # max completion tokens per agent call (leaves headroom for reasoning)
 _AGENT_TOOL_RESULT_MAX_CHARS = 3500      # max chars per tool response appended to messages
-_PROVIDER_COOLDOWN_SECONDS = 300.0       # 5-minute cooldown after HTTP 429/402/400/404 or timeout
+_PROVIDER_COOLDOWN_SECONDS = 60.0        # 60-second cooldown after HTTP 429 or 402 (never for Cloudflare fallback)
 _PROVIDER_COOLDOWN_UNTIL: dict[tuple[str, str], float] = {}
 _PROVIDER_COOLDOWN_LOCK = threading.Lock()
 _AGENT_EXCLUDED_DIRS = frozenset({
@@ -3633,6 +3633,9 @@ def _call_chat_agent_completion(
         if isinstance(turn_state, dict):
             turn_state["sticky"] = key
 
+    def _can_cooldown(tier_name: str, model_id: str) -> bool:
+        return tier_name != "cloudflare" and model_id not in _AGENT_CF_MODELS
+
     def _set_cooldown(key: tuple[str, str]) -> None:
         with _PROVIDER_COOLDOWN_LOCK:
             _PROVIDER_COOLDOWN_UNTIL[key] = time.time() + _PROVIDER_COOLDOWN_SECONDS
@@ -3690,7 +3693,21 @@ def _call_chat_agent_completion(
         if sticky_matches:
             providers = sticky_matches + [p for p in providers if (p["url"], p["model"]) != sticky_key]
 
-    req_timeout_exc = getattr(getattr(requests, "exceptions", None), "Timeout", None)
+    # Safety net: if every candidate model is in cooldown, clear them and attempt the waterfall normally
+    now_check = time.time()
+    with _PROVIDER_COOLDOWN_LOCK:
+        active_cooled = [
+            (p["url"], p["model"])
+            for p in providers
+            if _PROVIDER_COOLDOWN_UNTIL.get((p["url"], p["model"]), 0.0) > now_check
+        ]
+        if providers and len(active_cooled) == len(providers):
+            for ck in active_cooled:
+                _PROVIDER_COOLDOWN_UNTIL.pop(ck, None)
+            logger.info(
+                "[AI Chat] status=cooldown_reset_all count=%d reason=all_models_in_cooldown",
+                len(active_cooled),
+            )
 
     for prov in providers:
         tier = prov["tier"]
@@ -3698,21 +3715,22 @@ def _call_chat_agent_completion(
         api_key = prov["api_key"]
         model_id = prov["model"]
         cooldown_key = (ep_url, model_id)
-        now = time.time()
-        with _PROVIDER_COOLDOWN_LOCK:
-            cooldown_until = _PROVIDER_COOLDOWN_UNTIL.get(cooldown_key, 0.0)
-            if cooldown_until > now:
-                rem_cd = int(cooldown_until - now)
-                logger.info(
-                    "[AI Chat] tier=%s model=%s status=cooldown_skip remaining=%ds",
-                    tier,
-                    model_id,
-                    rem_cd,
-                )
-                errors.append(f"{tier}:{model_id}: cooldown ({rem_cd}s)")
-                continue
-            if cooldown_key in _PROVIDER_COOLDOWN_UNTIL:
-                del _PROVIDER_COOLDOWN_UNTIL[cooldown_key]
+        if _can_cooldown(tier, model_id):
+            now = time.time()
+            with _PROVIDER_COOLDOWN_LOCK:
+                cooldown_until = _PROVIDER_COOLDOWN_UNTIL.get(cooldown_key, 0.0)
+                if cooldown_until > now:
+                    rem_cd = int(cooldown_until - now)
+                    logger.info(
+                        "[AI Chat] tier=%s model=%s status=cooldown_skip remaining=%ds",
+                        tier,
+                        model_id,
+                        rem_cd,
+                    )
+                    errors.append(f"{tier}:{model_id}: cooldown ({rem_cd}s)")
+                    continue
+                if cooldown_key in _PROVIDER_COOLDOWN_UNTIL:
+                    del _PROVIDER_COOLDOWN_UNTIL[cooldown_key]
 
         rem = _left()
         if rem < 2.5:
@@ -3764,7 +3782,7 @@ def _call_chat_agent_completion(
             else:
                 _mark_failed(cooldown_key)
                 body_snippet = (res.text or "")[:200]
-                if res.status_code in (429, 402, 400, 404):
+                if res.status_code in (429, 402) and _can_cooldown(tier, model_id):
                     _set_cooldown(cooldown_key)
                     logger.warning(
                         "[AI Chat] tier=%s model=%s status=%s cooldown=%ds body=%s",
@@ -3785,30 +3803,13 @@ def _call_chat_agent_completion(
                 errors.append(f"{tier}:{model_id}: HTTP {res.status_code}")
         except Exception as exc:
             _mark_failed(cooldown_key)
-            is_timeout = (
-                isinstance(exc, TimeoutError)
-                or (isinstance(req_timeout_exc, type) and isinstance(exc, req_timeout_exc))
-                or "timeout" in type(exc).__name__.lower()
+            logger.warning(
+                "[AI Chat] tier=%s model=%s status=%s err=%s",
+                tier,
+                model_id,
+                type(exc).__name__,
+                str(exc)[:200],
             )
-            err_snippet = str(exc)[:200]
-            if is_timeout:
-                _set_cooldown(cooldown_key)
-                logger.warning(
-                    "[AI Chat] tier=%s model=%s status=%s cooldown=%ds err=%s",
-                    tier,
-                    model_id,
-                    type(exc).__name__,
-                    int(_PROVIDER_COOLDOWN_SECONDS),
-                    err_snippet,
-                )
-            else:
-                logger.warning(
-                    "[AI Chat] tier=%s model=%s status=%s err=%s",
-                    tier,
-                    model_id,
-                    type(exc).__name__,
-                    err_snippet,
-                )
             errors.append(f"{tier}:{model_id}: {type(exc).__name__}")
 
     meta["error"] = "; ".join(errors)[:300] or "no AI provider responded"
