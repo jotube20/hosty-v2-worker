@@ -5,6 +5,7 @@ import hmac
 import json
 import base64
 import time
+import uuid
 import shutil
 import hashlib
 import logging
@@ -2541,6 +2542,10 @@ _AGENT_TOOL_RESULT_MAX_CHARS = 3500      # max chars per tool response appended 
 _PROVIDER_COOLDOWN_SECONDS = 60.0        # 60-second cooldown after HTTP 429 or 402 (never for Cloudflare fallback)
 _PROVIDER_COOLDOWN_UNTIL: dict[tuple[str, str], float] = {}
 _PROVIDER_COOLDOWN_LOCK = threading.Lock()
+_CHAT_AGENT_ASYNC_DEADLINE_SECONDS = 90.0
+_AI_CHAT_JOB_TTL_SECONDS = 600.0         # prune async jobs older than 10 minutes
+AI_CHAT_JOBS: dict[str, dict] = {}
+_AI_CHAT_JOBS_LOCK = threading.Lock()
 _AGENT_EXCLUDED_DIRS = frozenset({
     "node_modules",
     ".hosty_libs",
@@ -3431,6 +3436,86 @@ def _clean_assistant_text(raw_content: object) -> str:
     return _strip_emojis(text.strip())
 
 
+def _extract_thinking_snippet(message: dict | None, raw_content: object = None, max_chars: int = 280) -> str:
+    """Extract a clean, user-safe reasoning snippet (<= max_chars) stripped of raw JSON and tool schemas."""
+    raw_thought = ""
+    if isinstance(message, dict):
+        for field in ("reasoning_content", "reasoning"):
+            val = message.get(field)
+            if isinstance(val, str) and val.strip():
+                raw_thought = val.strip()
+                break
+        if raw_content is None:
+            raw_content = message.get("content")
+
+    if not raw_thought:
+        if isinstance(raw_content, list):
+            parts: list[str] = []
+            for item in raw_content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(str(item.get("text") or ""))
+                elif isinstance(item, str):
+                    parts.append(item)
+            content_str = "\n".join(parts)
+        elif isinstance(raw_content, str):
+            content_str = raw_content
+        else:
+            content_str = ""
+        if content_str:
+            closed = re.findall(r"<think>([\s\S]*?)</think>", content_str, flags=re.IGNORECASE)
+            if closed:
+                raw_thought = "\n".join(c.strip() for c in closed if c.strip())
+            else:
+                m_open = re.search(r"<think>([\s\S]*)$", content_str, flags=re.IGNORECASE)
+                if m_open:
+                    raw_thought = m_open.group(1).strip()
+
+    if not raw_thought:
+        return ""
+
+    snippet = _redact_secrets_text(raw_thought)
+    snippet = re.sub(r"<tool_call>[\s\S]*?</tool_call>", " ", snippet, flags=re.IGNORECASE)
+    snippet = re.sub(r"<function_calls>[\s\S]*?</function_calls>", " ", snippet, flags=re.IGNORECASE)
+    snippet = re.sub(r"<invoke\b[\s\S]*?</invoke>", " ", snippet, flags=re.IGNORECASE)
+    snippet = re.sub(r"```[\s\S]*?```", " ", snippet)
+    snippet = re.sub(r"```[\s\S]*$", " ", snippet)
+    snippet = re.sub(r"</?(?:think|tool_call|tool_calls|function_calls|invoke|parameter)[^>]*>", " ", snippet, flags=re.IGNORECASE)
+
+    # Remove inline JSON objects containing quoted keys (up to 3 nesting levels)
+    for _ in range(3):
+        updated = re.sub(r'\{[^{}]*"[^"]+"\s*:[^{}]*\}', " ", snippet)
+        if updated == snippet:
+            break
+        snippet = updated
+
+    # Drop lines that look like raw JSON / tool schema lines
+    kept_lines: list[str] = []
+    for line in snippet.splitlines():
+        st = line.strip()
+        if not st:
+            continue
+        if st[0] in "{}[]":
+            continue
+        if re.match(r'^"[A-Za-z0-9_$-]+"\s*:', st):
+            continue
+        kept_lines.append(st)
+    snippet = " ".join(kept_lines)
+    # Strip leftover unclosed JSON schema tails starting with {"...":
+    snippet = re.sub(r'\{\s*"[A-Za-z0-9_$-]+"\s*:[\s\S]*$', " ", snippet)
+    snippet = _strip_emojis(re.sub(r"\s+", " ", snippet).strip())
+
+    if not snippet or not re.search(r"[\w\u0600-\u06FF]", snippet):
+        return ""
+    if len(snippet) > max_chars:
+        limit = max(1, max_chars - 3)
+        cut = snippet[:limit]
+        last_space = cut.rfind(" ")
+        if last_space > int(limit * 0.65):
+            cut = cut[:last_space]
+        snippet = cut.rstrip(" ,.;:") + "..."
+    return snippet
+
+
 def _normalize_response_tool_calls(message: dict, round_idx: int) -> list[dict]:
     """Normalize OpenAI tool_calls (or fallback inline <tool_call> blocks) into canonical OpenAI dicts."""
     normalized: list[dict] = []
@@ -3608,6 +3693,7 @@ def _call_chat_agent_completion(
     meta: dict,
     require_vision: bool = False,
     turn_state: dict | None = None,
+    on_thinking=None,
 ) -> dict | None:
     """Call the 3-tier OpenAI-compatible Waterfall (primary -> secondary -> cloudflare) with native tools."""
     started = time.monotonic()
@@ -3666,6 +3752,14 @@ def _call_chat_agent_completion(
         msg = first.get("message") if isinstance(first.get("message"), dict) else None
         if not msg:
             return None
+        thinking_snippet = _extract_thinking_snippet(msg, msg.get("content"))
+        if thinking_snippet:
+            meta["thinking_text"] = thinking_snippet
+            if on_thinking is not None:
+                try:
+                    on_thinking(thinking_snippet)
+                except Exception:
+                    pass
         tcs = _normalize_response_tool_calls(msg, round_idx)
         text = _clean_assistant_text(msg.get("content"))
         if not tcs and not text:
@@ -3746,6 +3840,8 @@ def _call_chat_agent_completion(
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if "deepseek-v4" in model_id.lower() and "sandbase.ai" in ep_url.lower():
+            payload["reasoning_effort"] = "low"
         try:
             res = requests.post(
                 ep_url,
@@ -3753,6 +3849,23 @@ def _call_chat_agent_completion(
                 json=payload,
                 timeout=req_timeout,
             )
+            if res.status_code == 400 and "reasoning_effort" in payload:
+                rem_retry = _left()
+                if rem_retry >= 2.5:
+                    logger.info(
+                        "[AI Chat] tier=%s model=%s status=400_retry_without_reasoning_effort body=%s",
+                        tier,
+                        model_id,
+                        (res.text or "")[:200],
+                    )
+                    retry_payload = dict(payload)
+                    retry_payload.pop("reasoning_effort", None)
+                    res = requests.post(
+                        ep_url,
+                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                        json=retry_payload,
+                        timeout=max(2.0, min(_CHAT_AGENT_HTTP_TIMEOUT, rem_retry)),
+                    )
             if res.status_code == 200:
                 try:
                     resp_json = res.json()
@@ -3857,6 +3970,7 @@ def _run_ai_chat_loop(
     attached_content: str = "",  # retained for call-site compatibility; never pre-stuffed
     budget: float = _CHAT_AGENT_DEADLINE_SECONDS,
     images: list[str] | None = None,
+    on_thinking=None,
 ) -> tuple[dict | None, dict]:
     del attached_content  # never pre-stuff source code before the model calls read_lines
     validated_images = list(images or [])
@@ -3876,6 +3990,7 @@ def _run_ai_chat_loop(
         "images_count": len(validated_images),
         "neurons_raw": 0.0,
         "neurons_used": 0,
+        "thinking_text": "",
     }
 
     def time_left() -> float:
@@ -3936,6 +4051,7 @@ def _run_ai_chat_loop(
             meta=meta,
             require_vision=has_images,
             turn_state=turn_state,
+            on_thinking=on_thinking,
         )
         if step is None:
             if round_idx == 0 and not gathered_tool_results and verified_state["patch"] is None:
@@ -4013,6 +4129,7 @@ def _run_ai_chat_loop(
             meta=meta,
             require_vision=has_images,
             turn_state=turn_state,
+            on_thinking=on_thinking,
         )
         if final_step is not None:
             meta["rounds"] = int(meta.get("rounds", 0)) + 1
@@ -4072,27 +4189,31 @@ def api_crash_diagnose():
     }), 200
 
 
-@server.route("/api/ai_chat", methods=["POST"])
-def api_ai_chat():
-    if not is_authorized():
-        return jsonify({"error": "Unauthorized"}), 401
+def _prune_ai_chat_jobs(now: float | None = None) -> None:
+    """Remove async AI chat jobs older than _AI_CHAT_JOB_TTL_SECONDS. Caller must hold _AI_CHAT_JOBS_LOCK."""
+    cutoff = (time.time() if now is None else now) - _AI_CHAT_JOB_TTL_SECONDS
+    expired = [jid for jid, job in AI_CHAT_JOBS.items() if float(job.get("created_at", 0.0)) < cutoff]
+    for jid in expired:
+        AI_CHAT_JOBS.pop(jid, None)
 
-    data = request.get_json(silent=True) or {}
+
+def _prepare_ai_chat_request(data: object) -> tuple[dict | None, tuple[dict, int] | None]:
+    """Validate an AI Chat JSON payload and return normalized params or an (error_dict, http_status) tuple."""
     if not isinstance(data, dict):
-        return jsonify({"success": False, "error": "Invalid JSON body"}), 400
+        return None, ({"success": False, "error": "Invalid JSON body"}, 400)
 
     bot_name = data.get("bot_name", "")
     try:
         folder = get_bot_dir(bot_name)
     except ValueError:
-        return jsonify({"success": False, "error": "Invalid or missing bot_name"}), 400
+        return None, ({"success": False, "error": "Invalid or missing bot_name"}, 400)
 
     if not os.path.isdir(folder):
-        return jsonify({"success": False, "error": "مجلد البوت غير موجود على السيرفر"}), 404
+        return None, ({"success": False, "error": "مجلد البوت غير موجود على السيرفر"}, 404)
 
     validated_images, img_err = _validate_chat_images(data.get("images"))
     if img_err:
-        return jsonify({"success": False, "error": img_err}), 400
+        return None, ({"success": False, "error": img_err}, 400)
 
     raw_msg = data.get("message")
     if isinstance(raw_msg, str) and raw_msg.strip():
@@ -4100,7 +4221,7 @@ def api_ai_chat():
     elif validated_images:
         user_message = _VISION_DEFAULT_PROMPT
     else:
-        return jsonify({"success": False, "error": "Missing or empty message"}), 400
+        return None, ({"success": False, "error": "Missing or empty message"}, 400)
 
     # Clamp history strictly to last 4 text-only messages (max 600 chars each; never forward base64 images)
     sanitized_history: list[dict[str, str]] = []
@@ -4127,41 +4248,24 @@ def api_ai_chat():
             or any(part in _AGENT_EXCLUDED_DIRS for part in attach_file.split("/"))
             or not is_safe_path(folder, attach_file)
         ):
-            return jsonify({"success": False, "error": "Invalid attach_file path"}), 403
+            return None, ({"success": False, "error": "Invalid attach_file path"}, 403)
         fpath = os.path.join(folder, attach_file)
         if os.path.islink(fpath) or not os.path.isfile(fpath):
             attach_file = ""
 
-    bot_key = os.path.basename(folder)
-    chat_res: dict | None = None
-    meta: dict = {
-        "provider": "none",
-        "tier": "none",
-        "model": "none",
-        "rounds": 0,
-        "error": "",
-        "llm_calls": 0,
-        "prompt_tokens": 0,
-        "completion_tokens": 0,
-        "total_tokens": 0,
-        "images_count": len(validated_images),
-        "neurons_raw": 0.0,
-        "neurons_used": 0,
-    }
-    try:
-        chat_res, meta = _run_ai_chat_loop(
-            folder=folder,
-            bot_key=bot_key,
-            user_message=user_message,
-            history=sanitized_history,
-            include_logs=include_logs,
-            attach_file=attach_file,
-            images=validated_images,
-        )
-    except Exception as exc:  # never let an unexpected error become a 500/504 for the UI
-        meta["error"] = f"unexpected {type(exc).__name__}: {exc}"[:300]
-        logger.exception("[AI_CHAT] unexpected failure for bot=%s", bot_key)
+    return {
+        "folder": folder,
+        "bot_key": os.path.basename(folder),
+        "user_message": user_message,
+        "sanitized_history": sanitized_history,
+        "include_logs": include_logs,
+        "attach_file": attach_file,
+        "validated_images": validated_images,
+    }, None
 
+
+def _build_ai_chat_response_payload(chat_res: dict | None, meta: dict, validated_images: list[str]) -> dict:
+    """Format the standard AI Chat response payload and log concise usage telemetry."""
     llm_calls = int(meta.get("llm_calls", 0))
     if chat_res and llm_calls > 0:
         neurons_used = max(1, int(round(float(meta.get("neurons_raw", meta.get("neurons_used", 0))))))
@@ -4185,7 +4289,7 @@ def api_ai_chat():
     )
 
     if chat_res:
-        return jsonify({
+        return {
             "success": True,
             "reply": chat_res["reply"],
             "mode": chat_res["mode"],
@@ -4202,7 +4306,7 @@ def api_ai_chat():
                 "completion_tokens": completion_tokens,
                 "total_tokens": total_tokens,
             },
-        }), 200
+        }
 
     fallback_reply = (
         _VISION_FALLBACK_REPLY
@@ -4213,7 +4317,7 @@ def api_ai_chat():
             else "خدمة المساعد الذكي غير مفعلة حالياً لعدم توفر مفاتيح الذكاء الاصطناعي في إعدادات الخادم."
         )
     )
-    return jsonify({
+    return {
         "success": True,
         "reply": fallback_reply,
         "mode": "chat",
@@ -4230,7 +4334,134 @@ def api_ai_chat():
             "completion_tokens": 0,
             "total_tokens": 0,
         },
-    }), 200
+    }
+
+
+@server.route("/api/ai_chat", methods=["POST"])
+def api_ai_chat():
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.get_json(silent=True) or {}
+    params, err = _prepare_ai_chat_request(data)
+    if err is not None:
+        err_payload, err_status = err
+        return jsonify(err_payload), err_status
+
+    chat_res: dict | None = None
+    meta: dict = {
+        "provider": "none",
+        "tier": "none",
+        "model": "none",
+        "rounds": 0,
+        "error": "",
+        "llm_calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "images_count": len(params["validated_images"]),
+        "neurons_raw": 0.0,
+        "neurons_used": 0,
+        "thinking_text": "",
+    }
+    try:
+        chat_res, meta = _run_ai_chat_loop(
+            folder=params["folder"],
+            bot_key=params["bot_key"],
+            user_message=params["user_message"],
+            history=params["sanitized_history"],
+            include_logs=params["include_logs"],
+            attach_file=params["attach_file"],
+            images=params["validated_images"],
+        )
+    except Exception as exc:  # never let an unexpected error become a 500/504 for the UI
+        meta["error"] = f"unexpected {type(exc).__name__}: {exc}"[:300]
+        logger.exception("[AI_CHAT] unexpected failure for bot=%s", params["bot_key"])
+
+    return jsonify(_build_ai_chat_response_payload(chat_res, meta, params["validated_images"])), 200
+
+
+@server.route("/api/ai_chat/start", methods=["POST"])
+def api_ai_chat_start():
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.get_json(silent=True) or {}
+    params, err = _prepare_ai_chat_request(data)
+    if err is not None:
+        err_payload, err_status = err
+        return jsonify(err_payload), err_status
+
+    now = time.time()
+    job_id = str(uuid.uuid4())
+    with _AI_CHAT_JOBS_LOCK:
+        _prune_ai_chat_jobs(now)
+        AI_CHAT_JOBS[job_id] = {
+            "status": "running",
+            "thinking_text": "",
+            "created_at": now,
+        }
+
+    def _on_thinking(snippet: str) -> None:
+        if not snippet:
+            return
+        with _AI_CHAT_JOBS_LOCK:
+            job = AI_CHAT_JOBS.get(job_id)
+            if job is not None and job.get("status") == "running":
+                job["thinking_text"] = snippet
+
+    def _run_job() -> None:
+        try:
+            chat_res, meta = _run_ai_chat_loop(
+                folder=params["folder"],
+                bot_key=params["bot_key"],
+                user_message=params["user_message"],
+                history=params["sanitized_history"],
+                include_logs=params["include_logs"],
+                attach_file=params["attach_file"],
+                budget=_CHAT_AGENT_ASYNC_DEADLINE_SECONDS,
+                images=params["validated_images"],
+                on_thinking=_on_thinking,
+            )
+            result_payload = _build_ai_chat_response_payload(chat_res, meta, params["validated_images"])
+            with _AI_CHAT_JOBS_LOCK:
+                prev_thinking = str((AI_CHAT_JOBS.get(job_id) or {}).get("thinking_text") or "")
+                final_thinking = str(meta.get("thinking_text") or "").strip() or prev_thinking
+                AI_CHAT_JOBS[job_id] = {
+                    "status": "done",
+                    "result": result_payload,
+                    "thinking_text": final_thinking,
+                    "created_at": now,
+                }
+        except Exception:
+            logger.exception("[AI_CHAT_ASYNC] unexpected failure for job=%s bot=%s", job_id, params["bot_key"])
+            with _AI_CHAT_JOBS_LOCK:
+                prev_thinking = str((AI_CHAT_JOBS.get(job_id) or {}).get("thinking_text") or "")
+                AI_CHAT_JOBS[job_id] = {
+                    "status": "error",
+                    "error": "حدث خطأ غير متوقع أثناء معالجة طلبك. حاول مجدداً بعد لحظات.",
+                    "thinking_text": prev_thinking,
+                    "created_at": now,
+                }
+
+    threading.Thread(target=_run_job, daemon=True, name=f"ai-chat-{job_id[:8]}").start()
+    return jsonify({"job_id": job_id, "status": "running"}), 200
+
+
+@server.route("/api/ai_chat/status/<job_id>", methods=["GET"])
+def api_ai_chat_status(job_id: str):
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+
+    now = time.time()
+    with _AI_CHAT_JOBS_LOCK:
+        job = AI_CHAT_JOBS.get(job_id)
+        if job is None:
+            return jsonify({"error": "Job not found or expired"}), 404
+        if now - float(job.get("created_at", 0.0)) > _AI_CHAT_JOB_TTL_SECONDS:
+            AI_CHAT_JOBS.pop(job_id, None)
+            return jsonify({"error": "Job not found or expired"}), 404
+        return jsonify(dict(job)), 200
 
 
 @server.route("/api/autofix", methods=["POST"])
