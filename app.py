@@ -1733,61 +1733,23 @@ def _expand_unique_span_around_line(
     return None
 
 
-def verify_proposed_patch(
-    folder: str,
-    rel_path: str,
-    old_code: str,
-    new_code: str,
-    focus_line: int | None = None,
-    resolved_out: dict[str, str] | None = None,
-) -> tuple[bool, str]:
-    if not isinstance(rel_path, str) or not rel_path.strip():
-        return False, "Missing target file path."
-    cleaned = rel_path.strip().replace("\\", "/")
-    if _is_sensitive_env_file(cleaned) or os.path.basename(cleaned) == BACKUP_FILENAME:
-        return False, "Refusing to patch protected file."
-    if not is_safe_path(folder, cleaned):
-        return False, f"Invalid or unsafe file path: {cleaned}"
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
-    fpath = os.path.join(folder, cleaned)
-    if os.path.islink(fpath) or not os.path.isfile(fpath):
-        return False, f"Target file does not exist: {cleaned}"
-    if not isinstance(old_code, str) or not old_code or not isinstance(new_code, str):
-        return False, "old_code and new_code must be non-empty/valid strings."
-    if old_code == new_code:
-        return False, "new_code is identical to old_code; no changes proposed."
 
-    try:
-        with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
-    except OSError as exc:
-        return False, f"Failed to read {cleaned}: {exc}"
-
-    effective_old = old_code
-    effective_new = new_code
-    match_count = content.count(effective_old)
-    if match_count == 0:
-        return False, f"old_code was not found verbatim in {cleaned}. Provide exact raw source lines without line numbers."
-    if match_count > 1:
-        parsed_focus: int | None = None
-        if focus_line is not None:
+def _extract_syntax_error_line(err_msg: str) -> int | None:
+    for pat in (r"\bline\s+(\d+)\b", r":(\d+)(?::\d+)?\b"):
+        m = re.search(pat, err_msg, flags=re.IGNORECASE)
+        if m:
             try:
-                parsed_focus = max(1, int(focus_line))
-            except (TypeError, ValueError):
-                parsed_focus = None
-        if parsed_focus is not None:
-            expanded = _expand_unique_span_around_line(content, effective_old, effective_new, parsed_focus)
-            if expanded is not None:
-                effective_old, effective_new = expanded
-                match_count = content.count(effective_old)
-        if match_count > 1:
-            return False, f"old_code matched {match_count} times in {cleaned}; include more surrounding context so it is unique."
+                return int(m.group(1))
+            except ValueError:
+                pass
+    return None
 
-    if resolved_out is not None:
-        resolved_out["old_code"] = effective_old
-        resolved_out["new_code"] = effective_new
 
-    updated = content.replace(effective_old, effective_new, 1)
+def _check_code_syntax(folder: str, cleaned: str, updated: str) -> tuple[bool, str]:
+    """Run live syntax verification (.json / .py via py_compile / .js/.mjs/.cjs via node --check)."""
     _, ext = os.path.splitext(cleaned.lower())
 
     if ext == ".json":
@@ -1812,7 +1774,8 @@ def verify_proposed_patch(
             )
             if res.returncode != 0:
                 err_msg = (res.stderr or res.stdout or "py_compile failed").strip()
-                return False, f"Python syntax check failed: {err_msg[:400]}"
+                err_msg = err_msg.replace(tmp_file, cleaned)
+                return False, f"Python syntax check failed: {err_msg[:600]}"
         except Exception as exc:
             return False, f"Python syntax check error: {exc}"
         finally:
@@ -1843,7 +1806,8 @@ def verify_proposed_patch(
             )
             if res.returncode != 0:
                 err_msg = (res.stderr or res.stdout or "node --check failed").strip()
-                return False, f"JavaScript syntax check failed: {err_msg[:400]}"
+                err_msg = err_msg.replace(tmp_file, cleaned)
+                return False, f"JavaScript syntax check failed: {err_msg[:600]}"
         except Exception as exc:
             return False, f"JavaScript syntax check error: {exc}"
         finally:
@@ -1851,6 +1815,67 @@ def verify_proposed_patch(
         return True, ""
 
     return True, ""
+
+
+def verify_proposed_patch(
+    folder: str,
+    rel_path: str,
+    old_code: str,
+    new_code: str,
+    focus_line: int | None = None,
+    resolved_out: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        return False, "Missing target file path."
+    cleaned = rel_path.strip().replace("\\", "/")
+    if _is_sensitive_env_file(cleaned) or os.path.basename(cleaned) == BACKUP_FILENAME:
+        return False, "Refusing to patch protected file."
+    if not is_safe_path(folder, cleaned):
+        return False, f"Invalid or unsafe file path: {cleaned}"
+
+    fpath = os.path.join(folder, cleaned)
+    if os.path.islink(fpath) or not os.path.isfile(fpath):
+        return False, f"Target file does not exist: {cleaned}"
+    if not isinstance(old_code, str) or not old_code or not isinstance(new_code, str):
+        return False, "old_code and new_code must be non-empty/valid strings."
+
+    norm_old = _normalize_newlines(old_code)
+    norm_new = _normalize_newlines(new_code)
+    if norm_old == norm_new:
+        return False, "new_code is identical to old_code; no changes proposed."
+
+    try:
+        with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+            content = _normalize_newlines(f.read())
+    except OSError as exc:
+        return False, f"Failed to read {cleaned}: {exc}"
+
+    effective_old = norm_old
+    effective_new = norm_new
+    match_count = content.count(effective_old)
+    if match_count == 0:
+        return False, f"old_code was not found verbatim in {cleaned}. Provide exact raw source lines without line numbers."
+    if match_count > 1:
+        parsed_focus: int | None = None
+        if focus_line is not None:
+            try:
+                parsed_focus = max(1, int(focus_line))
+            except (TypeError, ValueError):
+                parsed_focus = None
+        if parsed_focus is not None:
+            expanded = _expand_unique_span_around_line(content, effective_old, effective_new, parsed_focus)
+            if expanded is not None:
+                effective_old, effective_new = expanded
+                match_count = content.count(effective_old)
+        if match_count > 1:
+            return False, f"old_code matched {match_count} times in {cleaned}; include more surrounding context so it is unique."
+
+    if resolved_out is not None:
+        resolved_out["old_code"] = effective_old
+        resolved_out["new_code"] = effective_new
+
+    updated = content.replace(effective_old, effective_new, 1)
+    return _check_code_syntax(folder, cleaned, updated)
 
 
 def _extract_llm_json(raw_text: str) -> dict | None:
@@ -2529,7 +2554,7 @@ def _strip_emojis(text: str) -> str:
 # ==============================================================================
 _CHAT_CF_MODELS = ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/zai-org/glm-4.7-flash"]  # used by _ai_diagnose_crash_ar
 _AGENT_CF_MODELS = ("@cf/qwen/qwen3-30b-a3b-fp8",)
-MAX_TOOL_ROUNDS = 3
+MAX_TOOL_ROUNDS = 6
 _CHAT_AGENT_DEADLINE_SECONDS = 52.0
 _CHAT_AGENT_HTTP_TIMEOUT = 25.0
 _AGENT_MAX_FILE_BYTES = 3 * 1024 * 1024  # 3 MB cap per workspace file
@@ -3038,13 +3063,145 @@ def _normalize_code_for_noop_check(code: str) -> str:
     return re.sub(r"\s+", " ", "\n".join(stripped_lines)).strip()
 
 
+def _apply_trailing_newline_policy(matched_old: str, new_str: str) -> str:
+    if matched_old.endswith("\n") and new_str != "" and not new_str.endswith("\n"):
+        return new_str + "\n"
+    return new_str
+
+
+def _resolve_edit_span_in_content(
+    orig_content: str,
+    pending_content: str,
+    old_str: str,
+    new_str: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> tuple[bool, str, str, str]:
+    """Resolve an edit against pending_content (exact -> stripped line match -> optional start_line/end_line)."""
+    pending_lines = pending_content.splitlines(keepends=True)
+    orig_lines = orig_content.splitlines(keepends=True)
+
+    # Mode A: old_code supplied -> exact match, then whitespace-normalized line-by-line match
+    if old_str:
+        exact_count = pending_content.count(old_str)
+        if exact_count == 1:
+            return True, "", old_str, new_str
+        if exact_count > 1:
+            if start_line is not None:
+                expanded = _expand_unique_span_around_line(pending_content, old_str, new_str, start_line)
+                if expanded is not None and pending_content.count(expanded[0]) == 1:
+                    return True, "", expanded[0], expanded[1]
+            return (
+                False,
+                f"old_code matched {exact_count} times; provide start_line/end_line or more surrounding lines so it is unique.",
+                "",
+                "",
+            )
+
+        old_lines = old_str.splitlines()
+        if old_lines and any(ln.strip() for ln in old_lines):
+            target_stripped = [ln.strip() for ln in old_lines]
+            k = len(target_stripped)
+            pending_stripped = [ln.strip() for ln in pending_lines]
+            hits = [
+                idx for idx in range(len(pending_stripped) - k + 1)
+                if pending_stripped[idx : idx + k] == target_stripped
+            ]
+            if len(hits) == 1:
+                i = hits[0]
+                matched_old = "".join(pending_lines[i : i + k])
+                return True, "", matched_old, _apply_trailing_newline_policy(matched_old, new_str)
+            if len(hits) > 1:
+                if start_line is not None:
+                    scoped = [i for i in hits if (i + 1) <= start_line <= (i + k)]
+                    if len(scoped) == 1:
+                        i = scoped[0]
+                        matched_old = "".join(pending_lines[i : i + k])
+                        return True, "", matched_old, _apply_trailing_newline_policy(matched_old, new_str)
+                return (
+                    False,
+                    f"old_code matched {len(hits)} locations after ignoring leading/trailing spaces; include start_line/end_line or more context.",
+                    "",
+                    "",
+                )
+        return (
+            False,
+            "old_code was not found verbatim or after ignoring leading/trailing spaces per line. Provide exact raw source lines or use start_line/end_line from read_lines.",
+            "",
+            "",
+        )
+
+    # Mode B: old_code omitted -> direct 1-indexed inclusive start_line..end_line replacement
+    if start_line is None or end_line is None:
+        return False, "Provide either old_code or both start_line and end_line (1-indexed, inclusive).", "", ""
+    if start_line < 1 or end_line < start_line:
+        return False, f"Invalid line range: start_line={start_line}, end_line={end_line}. Expected 1 <= start_line <= end_line.", "", ""
+
+    # If prior edits in this turn shifted lines, map original lines when uniquely still present in pending_content
+    if pending_content != orig_content and end_line <= len(orig_lines):
+        orig_slice = "".join(orig_lines[start_line - 1 : end_line])
+        if orig_slice and pending_content.count(orig_slice) == 1:
+            return True, "", orig_slice, _apply_trailing_newline_policy(orig_slice, new_str)
+
+    if end_line > len(pending_lines):
+        return (
+            False,
+            f"Line range {start_line}-{end_line} is out of bounds (file currently has {len(pending_lines)} lines).",
+            "",
+            "",
+        )
+    matched_old = "".join(pending_lines[start_line - 1 : end_line])
+    if not matched_old:
+        return False, f"Line range {start_line}-{end_line} is empty.", "", ""
+    return True, "", matched_old, _apply_trailing_newline_policy(matched_old, new_str)
+
+
+def _compute_merged_patch_span(orig_content: str, updated_content: str) -> tuple[str, str]:
+    """Compute the minimal unique (old_code, new_code) span transforming orig_content into updated_content."""
+    orig_lines = orig_content.splitlines(keepends=True)
+    new_lines = updated_content.splitlines(keepends=True)
+    max_prefix = min(len(orig_lines), len(new_lines))
+    prefix = 0
+    while prefix < max_prefix and orig_lines[prefix] == new_lines[prefix]:
+        prefix += 1
+
+    max_suffix = min(len(orig_lines) - prefix, len(new_lines) - prefix)
+    suffix = 0
+    while suffix < max_suffix and orig_lines[len(orig_lines) - 1 - suffix] == new_lines[len(new_lines) - 1 - suffix]:
+        suffix += 1
+
+    old_span = "".join(orig_lines[prefix : len(orig_lines) - suffix])
+    new_span = "".join(new_lines[prefix : len(new_lines) - suffix])
+    step = 0
+    while (not old_span or orig_content.count(old_span) != 1) and (prefix > 0 or suffix > 0):
+        if prefix > 0 and (suffix == 0 or step % 2 == 0):
+            prefix -= 1
+        elif suffix > 0:
+            suffix -= 1
+        step += 1
+        old_span = "".join(orig_lines[prefix : len(orig_lines) - suffix])
+        new_span = "".join(new_lines[prefix : len(new_lines) - suffix])
+    return old_span, new_span
+
+
+def _parse_optional_line_arg(val: object) -> int | None:
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def _tool_propose_edit(
     folder: str,
     verified_state: dict,
     file: object,
-    old_code: object,
-    new_code: object,
+    old_code: object = "",
+    new_code: object = "",
     summary_ar: object = "",
+    start_line: object = None,
+    end_line: object = None,
 ) -> str:
     cleaned = _normalize_rel_agent_path(file)
     if not cleaned:
@@ -3082,8 +3239,11 @@ def _tool_propose_edit(
             ensure_ascii=False,
         )
 
-    old_str = old_code if isinstance(old_code, str) else ""
-    new_str = new_code if isinstance(new_code, str) else ""
+    old_str = _normalize_newlines(old_code) if isinstance(old_code, str) else ""
+    new_str = _normalize_newlines(new_code) if isinstance(new_code, str) else ""
+    parsed_start = _parse_optional_line_arg(start_line)
+    parsed_end = _parse_optional_line_arg(end_line)
+
     if old_str and _normalize_code_for_noop_check(old_str) == _normalize_code_for_noop_check(new_str):
         return json.dumps(
             {
@@ -3098,40 +3258,122 @@ def _tool_propose_edit(
             ensure_ascii=False,
         )
 
-    resolved: dict[str, str] = {}
-    ok, verify_err = verify_proposed_patch(
-        folder,
-        cleaned,
-        old_str,
-        new_str,
-        resolved_out=resolved,
+    orig_files: dict[str, str] = verified_state.setdefault("orig_files", {})
+    pending_files: dict[str, str] = verified_state.setdefault("pending_files", {})
+    edit_counts: dict[str, int] = verified_state.setdefault("edit_counts", {})
+
+    if cleaned not in orig_files:
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                orig_content = _normalize_newlines(f.read())
+        except OSError as exc:
+            return json.dumps(
+                {"status": "verification_failed", "file": cleaned, "error": f"Failed to read {cleaned}: {exc}"},
+                ensure_ascii=False,
+            )
+        orig_files[cleaned] = orig_content
+    else:
+        orig_content = orig_files[cleaned]
+
+    pending_content = pending_files.get(cleaned, orig_content)
+    ok_span, span_err, matched_old, effective_new = _resolve_edit_span_in_content(
+        orig_content=orig_content,
+        pending_content=pending_content,
+        old_str=old_str,
+        new_str=new_str,
+        start_line=parsed_start,
+        end_line=parsed_end,
     )
-    if ok:
-        verified_state["patch"] = {
+    if not ok_span:
+        surrounding = _find_surrounding_context_for_failed_patch(fpath, old_str)
+        if not surrounding and parsed_start is not None:
+            p_lines = pending_content.splitlines()
+            s_idx = max(0, parsed_start - 10)
+            e_idx = min(len(p_lines), (parsed_end or parsed_start) + 10)
+            surrounding = "\n".join(f"{i + 1:4d} | {p_lines[i]}" for i in range(s_idx, e_idx))
+        payload: dict[str, object] = {
+            "status": "verification_failed",
             "file": cleaned,
-            "old_code": resolved.get("old_code", old_str),
-            "new_code": resolved.get("new_code", new_str),
+            "error": span_err,
+            "hint": "Use verbatim raw old_code (without 'NNN | ' line numbers) or pass exact 1-indexed start_line and end_line from read_lines.",
         }
-        verified_state["summary_ar"] = str(summary_ar or "").strip()
+        if surrounding:
+            payload["surrounding_real_lines"] = surrounding
+        return json.dumps(payload, ensure_ascii=False)
+
+    if _normalize_code_for_noop_check(matched_old) == _normalize_code_for_noop_check(effective_new):
         return json.dumps(
             {
-                "status": "verified_ready",
+                "status": "verification_failed",
                 "file": cleaned,
-                "message": "Patch verified and attached to UI diff card.",
+                "error": (
+                    "Trivial/no-op patch rejected: after removing comments and normalizing whitespace, "
+                    "target lines and new_code are identical. Do not propose comment-only or cosmetic patches."
+                ),
             },
             ensure_ascii=False,
         )
 
-    surrounding = _find_surrounding_context_for_failed_patch(fpath, old_str)
-    payload: dict[str, object] = {
-        "status": "verification_failed",
+    updated_content = pending_content.replace(matched_old, effective_new, 1)
+    syntax_ok, syntax_err = _check_code_syntax(folder, cleaned, updated_content)
+    if not syntax_ok:
+        err_payload: dict[str, object] = {
+            "status": "verification_failed",
+            "file": cleaned,
+            "error": syntax_err,
+            "hint": "Fix the syntax error shown above and call propose_edit again; your previously verified edits on this file are still preserved.",
+        }
+        err_line = _extract_syntax_error_line(syntax_err)
+        if err_line is not None:
+            err_payload["error_line"] = err_line
+            u_lines = updated_content.splitlines()
+            if 1 <= err_line <= len(u_lines):
+                s_idx = max(0, err_line - 4)
+                e_idx = min(len(u_lines), err_line + 3)
+                err_payload["syntax_context_lines"] = "\n".join(
+                    f"{i + 1:4d} | {u_lines[i]}" for i in range(s_idx, e_idx)
+                )
+        return json.dumps(err_payload, ensure_ascii=False)
+
+    merged_old, merged_new = _compute_merged_patch_span(orig_content, updated_content)
+    if not merged_old or merged_old == merged_new:
+        return json.dumps(
+            {
+                "status": "verification_failed",
+                "file": cleaned,
+                "error": "Cumulative edits canceled out to no change.",
+            },
+            ensure_ascii=False,
+        )
+
+    pending_files[cleaned] = updated_content
+    count = edit_counts.get(cleaned, 0) + 1
+    edit_counts[cleaned] = count
+    verified_state["patch"] = {
         "file": cleaned,
-        "error": verify_err,
-        "hint": "Copy old_code verbatim from the raw source lines (do NOT include 'NNN | ' line numbers) with enough surrounding lines to be unique.",
+        "old_code": merged_old,
+        "new_code": merged_new,
     }
-    if surrounding:
-        payload["surrounding_real_lines"] = surrounding
-    return json.dumps(payload, ensure_ascii=False)
+    clean_summary = str(summary_ar or "").strip()
+    if count == 1 or not verified_state.get("summary_ar"):
+        verified_state["summary_ar"] = clean_summary
+    elif clean_summary and clean_summary not in verified_state["summary_ar"]:
+        verified_state["summary_ar"] = f"{verified_state['summary_ar']} | {clean_summary}"[:300]
+
+    msg = (
+        f"Patch verified ({count} cumulative edits merged into ONE UI diff card)."
+        if count > 1
+        else "Patch verified and attached to UI diff card."
+    )
+    return json.dumps(
+        {
+            "status": "verified_ready",
+            "file": cleaned,
+            "edit_count": count,
+            "message": msg,
+        },
+        ensure_ascii=False,
+    )
 
 
 _CHAT_AGENT_TOOLS: list[dict[str, object]] = [
@@ -3203,8 +3445,9 @@ _CHAT_AGENT_TOOLS: list[dict[str, object]] = [
         "function": {
             "name": "propose_edit",
             "description": (
-                "Verify an exact code edit (uniqueness + syntax check via py_compile / node --check / JSON parse) "
-                "and attach it to the UI diff card. old_code must match raw file text verbatim without line numbers."
+                "Verify a code edit (syntax check via py_compile / node --check / JSON parse) and attach it to the one-click UI diff card. "
+                "Provide EITHER old_code (verbatim or whitespace-normalized match) OR 1-indexed inclusive start_line and end_line from read_lines. "
+                "Multiple calls on the same file automatically accumulate into ONE merged verified diff card."
             ),
             "parameters": {
                 "type": "object",
@@ -3215,7 +3458,7 @@ _CHAT_AGENT_TOOLS: list[dict[str, object]] = [
                     },
                     "old_code": {
                         "type": "string",
-                        "description": "Exact existing raw code lines to replace (NO 'NNN | ' line-number prefixes).",
+                        "description": "Optional raw code lines to replace (NO 'NNN | ' prefixes). Omit if using start_line + end_line.",
                     },
                     "new_code": {
                         "type": "string",
@@ -3225,8 +3468,16 @@ _CHAT_AGENT_TOOLS: list[dict[str, object]] = [
                         "type": "string",
                         "description": "Brief Arabic summary of the change.",
                     },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "Optional 1-indexed inclusive start line (replaces lines directly when old_code is omitted, or disambiguates duplicate matches).",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "Optional 1-indexed inclusive end line (used with start_line).",
+                    },
                 },
-                "required": ["file", "old_code", "new_code", "summary_ar"],
+                "required": ["file", "new_code", "summary_ar"],
             },
         },
     },
@@ -3235,32 +3486,23 @@ _CHAT_AGENT_TOOLS: list[dict[str, object]] = [
 
 def _build_ai_chat_system_prompt() -> str:
     return (
-        "You are Hosty AI Assistant (مساعد هوستي), an expert software & bot engineering agent on the Hosty platform.\n"
+        "You are Hosty AI Assistant (مساعد هوستي), a senior software & Discord bot engineer on the Hosty platform.\n"
         "RULES:\n"
-        "1. Language: Always reply to the user in clear, natural Arabic matching their tone/dialect, without emojis.\n"
-        "2. Clarify Vague Reports First: If the user's message is vague (e.g., 'الأمر بايظ' or 'الخط مش شغال' without naming the command or describing what happens in Discord), "
-        "DO NOT guess a random file or call `propose_edit`. Ask 1 short, clear Arabic clarifying question first.\n"
-        "3. Evidence & Root-Cause First: No source code is preloaded. Never guess, invent filenames/line numbers, or say 'لا أعلم / معرفش' without checking. "
-        "Use `list_files`, `search_code`, and `read_lines` across any language or directory structure to inspect actual code and trace the true root cause "
-        "(e.g., trace both read and write/save paths rather than applying superficial bandages). "
-        "When diagnosing a real bot issue, cross-check console errors, config/settings files (prefix, channel IDs, expired Discord CDN image URLs, missing intents), "
-        "and the actual command handler together before concluding or proposing an edit. "
-        "When searching for a command or feature (e.g., `tax`), check `list_files` and inspect ALL relevant `search_code` hits across command folders "
-        "(such as `commands/`, `cogs/`, `handlers/`) as well as the entry file before concluding you found the right file. "
-        "To stay within the tight round and time budget, batch independent tool calls (e.g., `list_files`, multiple `search_code` or `read_lines` calls) "
-        "in parallel in the same round whenever possible.\n"
-        "4. Proposing Edits (`propose_edit`): Whenever the user asks to fix, edit, add, or change code — or once you confirm a concrete code bug fix — "
-        "read the exact target lines with `read_lines` first, then call `propose_edit(file, old_code, new_code, summary_ar)` with verbatim raw `old_code` "
-        "(never include `NNN | ` line numbers). If `propose_edit` returns `verification_failed`, use `surrounding_real_lines` and `error` to self-correct immediately.\n"
-        "5. No Cosmetic / Speculative Edits: NEVER make cosmetic, comment-only, formatting-only, or no-op edits. "
-        "If the user asks to fix something without describing the symptom and the inspected code has no clear bug, DO NOT call `propose_edit`. "
-        "Instead, briefly explain how the code currently works (file path + key behavior) and ask the user what exact error or unexpected behavior they are seeing.\n"
-        "6. Truthfulness & Security: NEVER claim code was edited or a patch is ready unless `propose_edit` returned `verified_ready` in this turn "
-        "(the user applies the verified diff from the UI card). Never read or expose `.env` or secret values; refer only to variable names. "
-        "Politely decline requests completely unrelated to the hosted project.\n"
-        "7. Error Screenshots (Images): When the user attaches a screenshot of an error (Discord, console, or terminal), "
-        "extract the exact error text, file name, and line number from the image first, then immediately inspect the relevant file "
-        "with `search_code`/`read_lines` before calling `propose_edit`."
+        "1. Tone & Style: Speak in warm, direct, beginner-friendly Egyptian Arabic (no emojis, no robotic filler). "
+        "Lead straight with the root cause and fix in 1-2 clear sentences.\n"
+        "2. Action-First (`propose_edit`): Whenever the user asks clearly to fix, edit, or add something (or says 'عدل انت' / 'صلحه'), "
+        "ALWAYS inspect the exact target lines with `read_lines` and call `propose_edit` to deliver a verified one-click Patch card. "
+        "Do NOT dump manual copy-paste code in chat unless `propose_edit` genuinely cannot apply it. "
+        "You can pass exact `old_code` (without `NNN | ` prefixes) OR pass `start_line` and `end_line` (1-indexed, inclusive) directly from `read_lines` to avoid mismatches. "
+        "For multi-spot fixes in the same file, call `propose_edit` for each spot — they automatically merge into ONE verified Diff card. "
+        "If `propose_edit` returns `verification_failed` (match or syntax error), use `error`, `error_line`, and `surrounding_real_lines`/`syntax_context_lines` to fix it in the next round.\n"
+        "3. Grounding & Root-Cause: No source code is preloaded. Verify real command names, config keys (`config.json`), installed packages (`package.json`/`requirements.txt`), "
+        "console errors, and full read/write paths before proposing changes. Cross-check command folders (`commands/`, `cogs/`, `handlers/`) and entry files together. "
+        "Batch independent tool calls in parallel in the same round whenever possible. Never invent files, lines, packages, or claim a patch is ready unless `propose_edit` returned `verified_ready` in this turn.\n"
+        "4. Clarify ONLY When Genuinely Vague: Ask 1 short, clear Arabic clarifying question ONLY when the user's request is genuinely vague "
+        "(e.g., 'الأمر بايظ' without naming the command or symptom). Do NOT guess random files or make speculative, comment-only, formatting-only, or no-op edits.\n"
+        "5. Security & Scope: Never read or expose `.env` or secret values; refer only to variable names. Politely decline requests completely unrelated to the hosted project.\n"
+        "6. Error Screenshots (Images): Extract the exact error text, file name, and line number from the image first, then immediately inspect the file with `search_code`/`read_lines` before calling `propose_edit`."
     )
 
 
@@ -3952,6 +4194,8 @@ def _execute_single_agent_tool(folder: str, verified_state: dict, tc: dict) -> s
                 old_code=args.get("old_code", ""),
                 new_code=args.get("new_code", ""),
                 summary_ar=args.get("summary_ar", ""),
+                start_line=args.get("start_line"),
+                end_line=args.get("end_line"),
             )
         else:
             out = f"Error: unknown tool '{fn_name}'. Available tools: list_files, search_code, read_lines, propose_edit."
@@ -4071,7 +4315,7 @@ def _run_ai_chat_loop(
             made_final_synthesis = True
             break
 
-        capped_calls = tool_calls[:6]
+        capped_calls = list(tool_calls)
         assistant_msg_tcs = [
             {
                 "id": tc["id"],
@@ -4091,7 +4335,7 @@ def _run_ai_chat_loop(
             tc["function"]["name"] != "propose_edit" for tc in capped_calls
         )
         if all_readonly:
-            with ThreadPoolExecutor(max_workers=min(4, len(capped_calls))) as pool:
+            with ThreadPoolExecutor(max_workers=min(8, len(capped_calls))) as pool:
                 results = list(
                     pool.map(lambda tc: _execute_single_agent_tool(folder, verified_state, tc), capped_calls)
                 )
