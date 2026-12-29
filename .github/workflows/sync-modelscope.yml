@@ -23,7 +23,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Sync app.py to ModelScope Studio (master)
+      - name: Sync app.py and requirements.txt to ModelScope Studio (master)
         env:
           MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
         run: |
@@ -36,12 +36,13 @@ jobs:
           rm -rf /tmp/ms-repo
           git clone --depth 1 --branch master "https://oauth2:${MODELSCOPE_TOKEN}@www.modelscope.ai/studios/Joeyyy/gmblyas-2.git" /tmp/ms-repo
           cp "${GITHUB_WORKSPACE}/app.py" /tmp/ms-repo/app.py
+          cp "${GITHUB_WORKSPACE}/requirements.txt" /tmp/ms-repo/requirements.txt
           git -C /tmp/ms-repo config user.name "github-actions[bot]"
           git -C /tmp/ms-repo config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C /tmp/ms-repo add app.py
+          git -C /tmp/ms-repo add app.py requirements.txt
           if git -C /tmp/ms-repo diff --cached --quiet; then
-            echo "No changes to app.py; ModelScope master is already up to date."
+            echo "No changes to app.py or requirements.txt; ModelScope master is already up to date."
             exit 0
           fi
-          git -C /tmp/ms-repo commit -m "Sync app.py from GitHub"
+          git -C /tmp/ms-repo commit -m "Sync app.py and requirements.txt from GitHub"
           git -C /tmp/ms-repo push origin master
