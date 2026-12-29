@@ -5238,6 +5238,449 @@ def serve_layout():
 app.layout = serve_layout
 
 
+# ==============================================================================
+# DIRECT-TO-CLOUDFLARE-R2 ASYNC UPLOADS (/internal/upload_*)
+# ==============================================================================
+try:
+    MAX_UPLOAD_MB = max(1, int((os.getenv("MAX_UPLOAD_MB", "150") or "150").strip()))
+except ValueError:
+    MAX_UPLOAD_MB = 150
+MAX_UPLOAD_R2_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+R2_UPLOAD_PRESIGN_EXPIRES = 1800  # 30 minutes
+R2_UPLOAD_JOB_TTL_SECONDS = 1800  # 30 minutes
+R2_UPLOAD_MAX_ZIP_FILES = 5000
+R2_UPLOAD_MAX_ZIP_UNCOMPRESSED_BYTES = max(500 * 1024 * 1024, MAX_UPLOAD_R2_BYTES)
+
+_R2_UPLOAD_JOBS: dict[str, dict] = {}
+_R2_UPLOAD_JOBS_LOCK = threading.Lock()
+_R2_UPLOAD_CLIENT_LOCK = threading.Lock()
+_R2_UPLOAD_CLIENT_STATE: dict[str, object] = {"cfg": None, "client": None}
+
+
+def _get_r2_upload_client() -> tuple[object | None, str, str | None]:
+    """Return a cached (boto3_s3_client, bucket_name, error_message) for Cloudflare R2."""
+    bucket = (os.getenv("R2_BUCKET_NAME", "") or os.getenv("R2_BUCKET", "")).strip()
+    access_key = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+    secret_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+    endpoint_url = os.getenv("R2_ENDPOINT_URL", "").strip()
+    if not endpoint_url:
+        account_id = (os.getenv("R2_ACCOUNT_ID", "") or os.getenv("CF_ACCOUNT_ID", "")).strip()
+        if account_id:
+            endpoint_url = f"https://{account_id}.r2.cloudflarestorage.com"
+
+    missing: list[str] = []
+    if not bucket:
+        missing.append("R2_BUCKET_NAME")
+    if not access_key:
+        missing.append("R2_ACCESS_KEY_ID")
+    if not secret_key:
+        missing.append("R2_SECRET_ACCESS_KEY")
+    if not endpoint_url:
+        missing.append("R2_ENDPOINT_URL (or R2_ACCOUNT_ID)")
+    if missing:
+        return None, "", f"R2 storage is not configured (missing: {', '.join(missing)})"
+
+    cfg_key = (endpoint_url, access_key, secret_key)
+    with _R2_UPLOAD_CLIENT_LOCK:
+        if _R2_UPLOAD_CLIENT_STATE["cfg"] == cfg_key and _R2_UPLOAD_CLIENT_STATE["client"] is not None:
+            return _R2_UPLOAD_CLIENT_STATE["client"], bucket, None
+        try:
+            import boto3
+            from botocore.config import Config
+        except ImportError:
+            return None, "", "boto3 is not installed on the worker"
+        client = boto3.client(
+            "s3",
+            endpoint_url=endpoint_url,
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            region_name="auto",
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        )
+        _R2_UPLOAD_CLIENT_STATE["cfg"] = cfg_key
+        _R2_UPLOAD_CLIENT_STATE["client"] = client
+        return client, bucket, None
+
+
+def _sanitize_r2_upload_filename(raw_name: object) -> tuple[str, str, str | None]:
+    """Validate upload filename against path traversal; return (local_filename, key_safe_filename, error)."""
+    if not isinstance(raw_name, str):
+        return "", "", "Invalid or missing filename"
+    cleaned = raw_name.strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or cleaned in {".", ".."}
+        or os.path.splitdrive(cleaned)[0]
+    ):
+        return "", "", "Invalid filename"
+    if len(cleaned) > 180:
+        return "", "", "Filename is too long"
+
+    key_safe = re.sub(r"[^a-zA-Z0-9._-]", "_", cleaned).strip("._")
+    if not key_safe:
+        _, ext = os.path.splitext(cleaned)
+        safe_ext = re.sub(r"[^a-zA-Z0-9.]", "", ext)[:20]
+        key_safe = f"upload{safe_ext}"
+    return cleaned, key_safe[:180], None
+
+
+def _sanitize_r2_target_path(raw_target: object) -> tuple[str, str | None]:
+    """Validate optional relative target directory path against path traversal."""
+    if raw_target is None:
+        return "", None
+    if not isinstance(raw_target, str):
+        return "", "Invalid target_path"
+    raw = raw_target.strip()
+    if not raw:
+        return "", None
+    if "\x00" in raw or os.path.splitdrive(raw)[0]:
+        return "", "Invalid target_path"
+    norm = raw.replace("\\", "/")
+    if norm.startswith("/"):
+        return "", "Invalid target_path"
+    parts = [p for p in norm.split("/") if p]
+    if any(p in {".", ".."} for p in parts):
+        return "", "Invalid target_path"
+    return "/".join(parts), None
+
+
+def _prune_r2_upload_jobs(now: float | None = None) -> None:
+    """Remove expired R2 upload jobs. Caller must hold _R2_UPLOAD_JOBS_LOCK."""
+    cutoff = (time.time() if now is None else now) - R2_UPLOAD_JOB_TTL_SECONDS
+    expired = [jid for jid, job in _R2_UPLOAD_JOBS.items() if float(job.get("created_at", 0.0)) < cutoff]
+    for jid in expired:
+        _R2_UPLOAD_JOBS.pop(jid, None)
+
+
+def _set_r2_upload_job(job_id: str, status: str, error: str = "") -> None:
+    with _R2_UPLOAD_JOBS_LOCK:
+        job = _R2_UPLOAD_JOBS.get(job_id)
+        if job is not None:
+            job["status"] = status
+            job["error"] = error
+
+
+def _merge_directory_tree(src_root: str, dst_root: str) -> None:
+    """Recursively move extracted files from src_root into dst_root, preserving unrelated siblings."""
+    os.makedirs(dst_root, exist_ok=True)
+    for item in os.listdir(src_root):
+        src_path = os.path.join(src_root, item)
+        dst_path = os.path.join(dst_root, item)
+        if os.path.isdir(src_path) and not os.path.islink(src_path):
+            if os.path.isfile(dst_path) or os.path.islink(dst_path):
+                os.unlink(dst_path)
+            _merge_directory_tree(src_path, dst_path)
+        else:
+            if os.path.isdir(dst_path) and not os.path.islink(dst_path):
+                shutil.rmtree(dst_path)
+            shutil.move(src_path, dst_path)
+
+
+def _extract_r2_zip_safely(zip_path: str, extract_dir: str) -> str:
+    """Validate and stream-extract a ZIP archive with symlink, Zip-Slip, and size protections."""
+    if not zipfile.is_zipfile(zip_path):
+        raise ValueError("Uploaded file is not a valid ZIP archive")
+
+    os.makedirs(extract_dir, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        eligible_infos: list[tuple[zipfile.ZipInfo, str]] = []
+        file_count = 0
+        declared_uncompressed = 0
+
+        for info in infos:
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError("ZIP archive contains symbolic links, which are forbidden")
+
+            raw_member = info.filename.replace("\\", "/")
+            if not raw_member or "\x00" in raw_member:
+                continue
+            if raw_member.startswith("/") or os.path.splitdrive(raw_member)[0]:
+                raise ValueError("ZIP archive contains unsafe absolute paths")
+
+            parts = [p for p in raw_member.split("/") if p and p != "."]
+            if ".." in parts:
+                raise ValueError("ZIP archive contains path traversal entries")
+            if not parts:
+                continue
+            if any(seg in {"node_modules", "__MACOSX", "__pycache__"} for seg in parts):
+                continue
+
+            rel_member = "/".join(parts)
+            if not is_safe_path(extract_dir, rel_member):
+                raise ValueError("ZIP archive contains invalid entry path")
+
+            if info.is_dir() or raw_member.endswith("/"):
+                eligible_infos.append((info, rel_member))
+                continue
+
+            if info.file_size < 0:
+                raise ValueError("Invalid file size in ZIP header")
+
+            file_count += 1
+            if file_count > R2_UPLOAD_MAX_ZIP_FILES:
+                raise ValueError(f"ZIP archive exceeds maximum file count ({R2_UPLOAD_MAX_ZIP_FILES} files)")
+
+            declared_uncompressed += info.file_size
+            if declared_uncompressed > R2_UPLOAD_MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise ValueError(
+                    f"ZIP archive exceeds maximum uncompressed size ({R2_UPLOAD_MAX_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)} MB)"
+                )
+
+            eligible_infos.append((info, rel_member))
+
+        actual_uncompressed = 0
+        for info, rel_member in eligible_infos:
+            dest_path = os.path.join(extract_dir, rel_member)
+            if not is_safe_path(extract_dir, rel_member):
+                raise ValueError("Unsafe extraction target")
+
+            if info.is_dir() or info.filename.replace("\\", "/").endswith("/"):
+                os.makedirs(dest_path, exist_ok=True)
+                continue
+
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            with zf.open(info, "r") as src, open(dest_path, "wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    actual_uncompressed += len(chunk)
+                    if actual_uncompressed > R2_UPLOAD_MAX_ZIP_UNCOMPRESSED_BYTES:
+                        raise ValueError(
+                            f"ZIP archive decompression exceeded {R2_UPLOAD_MAX_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)} MB limit"
+                        )
+                    dst.write(chunk)
+
+    extracted_items = os.listdir(extract_dir)
+    if len(extracted_items) == 1 and extracted_items[0].lower() != "src":
+        single_candidate = os.path.join(extract_dir, extracted_items[0])
+        if os.path.isdir(single_candidate) and not os.path.islink(single_candidate):
+            return single_candidate
+    return extract_dir
+
+
+def _run_r2_upload_commit_job(
+    job_id: str,
+    s3_client: object,
+    bucket: str,
+    r2_key: str,
+    bot_id: str,
+    folder: str,
+    local_filename: str,
+    target_path: str,
+    extract_zip: bool,
+) -> None:
+    os.makedirs(BOTS_DIR, exist_ok=True)
+    staging_root = tempfile.mkdtemp(prefix=".hosty_r2_upload_", dir=BOTS_DIR)
+    local_tmp_path = os.path.join(staging_root, "_upload.tmp")
+    try:
+        _set_r2_upload_job(job_id, "downloading")
+        head = s3_client.head_object(Bucket=bucket, Key=r2_key)
+        remote_size = int(head.get("ContentLength", 0)) if isinstance(head, dict) else 0
+        if remote_size > MAX_UPLOAD_R2_BYTES:
+            raise ValueError(f"Uploaded file exceeds maximum allowed size ({MAX_UPLOAD_MB} MB)")
+
+        s3_client.download_file(bucket, r2_key, local_tmp_path)
+        actual_size = os.path.getsize(local_tmp_path)
+        if actual_size > MAX_UPLOAD_R2_BYTES:
+            raise ValueError(f"Uploaded file exceeds maximum allowed size ({MAX_UPLOAD_MB} MB)")
+
+        if extract_zip and local_filename.lower().endswith(".zip"):
+            _set_r2_upload_job(job_id, "extracting")
+            extract_dir = os.path.join(staging_root, "extracted")
+            content_root = _extract_r2_zip_safely(local_tmp_path, extract_dir)
+            if target_path:
+                os.makedirs(folder, exist_ok=True)
+                if not is_safe_path(folder, target_path):
+                    raise ValueError("Invalid target_path")
+                dest_dir = os.path.join(folder, target_path)
+                _merge_directory_tree(content_root, dest_dir)
+            else:
+                stop_bot_process(bot_id)
+                if os.path.exists(folder):
+                    shutil.rmtree(folder)
+                os.makedirs(folder, exist_ok=True)
+                for item in os.listdir(content_root):
+                    shutil.move(os.path.join(content_root, item), os.path.join(folder, item))
+        else:
+            _set_r2_upload_job(job_id, "saving")
+            os.makedirs(folder, exist_ok=True)
+            rel_dest = f"{target_path}/{local_filename}" if target_path else local_filename
+            if not is_safe_path(folder, rel_dest):
+                raise ValueError("Invalid upload target")
+            dest_path = os.path.join(folder, rel_dest)
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            if not is_safe_path(folder, rel_dest) or os.path.isdir(dest_path):
+                raise ValueError("Invalid upload target")
+            shutil.move(local_tmp_path, dest_path)
+
+        _set_r2_upload_job(job_id, "done", "")
+    except Exception as exc:
+        logger.warning("[R2_UPLOAD] job=%s key=%s failed: %s", job_id, r2_key, exc)
+        _set_r2_upload_job(job_id, "error", str(exc)[:300])
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
+        try:
+            s3_client.delete_object(Bucket=bucket, Key=r2_key)
+        except Exception as del_exc:
+            logger.warning("[R2_UPLOAD] job=%s failed to delete temp object %s: %s", job_id, r2_key, del_exc)
+
+
+@server.route("/internal/upload_presign", methods=["POST"])
+def internal_upload_presign():
+    if not is_authorized():
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "Invalid JSON body"}), 400
+
+    bot_id = data.get("bot_id", "")
+    try:
+        folder = get_bot_dir(bot_id)
+    except ValueError:
+        return jsonify({"ok": False, "error": "Invalid or missing bot_id"}), 400
+    safe_bot_id = os.path.basename(folder)
+
+    _, key_safe_filename, fn_err = _sanitize_r2_upload_filename(data.get("filename"))
+    if fn_err:
+        return jsonify({"ok": False, "error": fn_err}), 400
+
+    target_path, tp_err = _sanitize_r2_target_path(data.get("target_path"))
+    if tp_err or (target_path and not is_safe_path(folder, target_path)):
+        return jsonify({"ok": False, "error": tp_err or "Invalid target_path"}), 400
+
+    raw_size = data.get("file_size")
+    if isinstance(raw_size, bool) or raw_size is None:
+        return jsonify({"ok": False, "error": "Invalid or missing file_size"}), 400
+    try:
+        file_size = int(raw_size)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Invalid file_size"}), 400
+    if file_size < 0 or file_size > MAX_UPLOAD_R2_BYTES:
+        return jsonify({"ok": False, "error": f"file_size exceeds maximum allowed size ({MAX_UPLOAD_MB} MB)"}), 400
+
+    raw_ct = data.get("content_type")
+    if raw_ct is None or (isinstance(raw_ct, str) and not raw_ct.strip()):
+        content_type = "application/octet-stream"
+    elif isinstance(raw_ct, str) and "\r" not in raw_ct and "\n" not in raw_ct:
+        content_type = raw_ct.strip()[:200]
+    else:
+        return jsonify({"ok": False, "error": "Invalid content_type"}), 400
+
+    s3_client, bucket, r2_err = _get_r2_upload_client()
+    if r2_err or s3_client is None:
+        return jsonify({"ok": False, "error": r2_err or "R2 client unavailable"}), 503
+
+    r2_key = f"tmp_uploads/{safe_bot_id}/{uuid.uuid4()}_{key_safe_filename}"
+    try:
+        upload_url = s3_client.generate_presigned_url(
+            "put_object",
+            Params={
+                "Bucket": bucket,
+                "Key": r2_key,
+                "ContentType": content_type,
+            },
+            ExpiresIn=R2_UPLOAD_PRESIGN_EXPIRES,
+        )
+    except Exception as exc:
+        logger.warning("[R2_UPLOAD] presign failed for bot=%s: %s", safe_bot_id, exc)
+        return jsonify({"ok": False, "error": "Failed to generate presigned upload URL"}), 500
+
+    return jsonify({
+        "ok": True,
+        "upload_url": upload_url,
+        "r2_key": r2_key,
+        "max_mb": MAX_UPLOAD_MB,
+    }), 200
+
+
+@server.route("/internal/upload_commit", methods=["POST"])
+def internal_upload_commit():
+    if not is_authorized():
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "Invalid JSON body"}), 400
+
+    bot_id = data.get("bot_id", "")
+    try:
+        folder = get_bot_dir(bot_id)
+    except ValueError:
+        return jsonify({"ok": False, "error": "Invalid or missing bot_id"}), 400
+    safe_bot_id = os.path.basename(folder)
+
+    r2_key = data.get("r2_key")
+    expected_prefix = f"tmp_uploads/{safe_bot_id}/"
+    if (
+        not isinstance(r2_key, str)
+        or not r2_key.startswith(expected_prefix)
+        or len(r2_key) <= len(expected_prefix)
+        or "\x00" in r2_key
+        or "\\" in r2_key
+        or ".." in r2_key.split("/")
+    ):
+        return jsonify({"ok": False, "error": "Invalid r2_key for bot_id"}), 400
+
+    local_filename, _, fn_err = _sanitize_r2_upload_filename(data.get("filename"))
+    if fn_err:
+        return jsonify({"ok": False, "error": fn_err}), 400
+
+    target_path, tp_err = _sanitize_r2_target_path(data.get("target_path"))
+    if tp_err or (target_path and not is_safe_path(folder, target_path)):
+        return jsonify({"ok": False, "error": tp_err or "Invalid target_path"}), 400
+
+    extract_zip = bool(data.get("extract_zip", False))
+
+    s3_client, bucket, r2_err = _get_r2_upload_client()
+    if r2_err or s3_client is None:
+        return jsonify({"ok": False, "error": r2_err or "R2 client unavailable"}), 503
+
+    now = time.time()
+    job_id = str(uuid.uuid4())
+    with _R2_UPLOAD_JOBS_LOCK:
+        _prune_r2_upload_jobs(now)
+        _R2_UPLOAD_JOBS[job_id] = {
+            "status": "downloading",
+            "error": "",
+            "created_at": now,
+        }
+
+    threading.Thread(
+        target=_run_r2_upload_commit_job,
+        args=(job_id, s3_client, bucket, r2_key, bot_id.strip(), folder, local_filename, target_path, extract_zip),
+        daemon=True,
+        name=f"r2-upload-{job_id[:8]}",
+    ).start()
+
+    return jsonify({"ok": True, "job_id": job_id}), 200
+
+
+@server.route("/internal/upload_status/<job_id>", methods=["GET"])
+def internal_upload_status(job_id: str):
+    if not is_authorized():
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    now = time.time()
+    with _R2_UPLOAD_JOBS_LOCK:
+        job = _R2_UPLOAD_JOBS.get(job_id)
+        if job is None:
+            return jsonify({"ok": False, "error": "Job not found or expired"}), 404
+        if now - float(job.get("created_at", 0.0)) > R2_UPLOAD_JOB_TTL_SECONDS:
+            _R2_UPLOAD_JOBS.pop(job_id, None)
+            return jsonify({"ok": False, "error": "Job not found or expired"}), 404
+        return jsonify({
+            "ok": True,
+            "status": job.get("status", "downloading"),
+            "error": job.get("error", ""),
+        }), 200
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port, debug=False)
