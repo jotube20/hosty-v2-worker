@@ -5379,7 +5379,35 @@ def _merge_directory_tree(src_root: str, dst_root: str) -> None:
             shutil.move(src_path, dst_path)
 
 
-def _extract_r2_zip_safely(zip_path: str, extract_dir: str) -> str:
+def _resolve_r2_bot_ref(data: dict) -> tuple[str, str, str, list[str]]:
+    """Resolve bot folder using existing routes' bot_name convention, falling back to bot_id.
+
+    Returns (bot_ref, safe_bot_key, folder, allowed_r2_prefixes). Raises ValueError if invalid.
+    """
+    raw_name = data.get("bot_name")
+    raw_id = data.get("bot_id")
+    clean_name = raw_name.strip() if isinstance(raw_name, str) else ""
+    clean_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    bot_ref = clean_name or clean_id
+    if not bot_ref:
+        raise ValueError("Invalid or missing bot_name/bot_id")
+
+    folder = get_bot_dir(bot_ref)
+    safe_key = os.path.basename(folder)
+    allowed_prefixes = [f"tmp_uploads/{safe_key}/"]
+
+    # Allow presign->commit transition when presign used bot_id and commit also supplies bot_name
+    if clean_id and clean_id != bot_ref:
+        id_folder = get_bot_dir(clean_id)
+        id_key = os.path.basename(id_folder)
+        id_prefix = f"tmp_uploads/{id_key}/"
+        if id_prefix not in allowed_prefixes:
+            allowed_prefixes.append(id_prefix)
+
+    return bot_ref, safe_key, folder, allowed_prefixes
+
+
+def _extract_r2_zip_safely(zip_path: str, extract_dir: str) -> tuple[str, int]:
     """Validate and stream-extract a ZIP archive with symlink, Zip-Slip, and size protections."""
     if not zipfile.is_zipfile(zip_path):
         raise ValueError("Uploaded file is not a valid ZIP archive")
@@ -5432,7 +5460,11 @@ def _extract_r2_zip_safely(zip_path: str, extract_dir: str) -> str:
 
             eligible_infos.append((info, rel_member))
 
+        if file_count == 0:
+            raise ValueError("ZIP archive contains no extractable files")
+
         actual_uncompressed = 0
+        extracted_file_count = 0
         for info, rel_member in eligible_infos:
             dest_path = os.path.join(extract_dir, rel_member)
             if not is_safe_path(extract_dir, rel_member):
@@ -5454,13 +5486,20 @@ def _extract_r2_zip_safely(zip_path: str, extract_dir: str) -> str:
                             f"ZIP archive decompression exceeded {R2_UPLOAD_MAX_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)} MB limit"
                         )
                     dst.write(chunk)
+            extracted_file_count += 1
+
+    if extracted_file_count == 0:
+        raise ValueError("ZIP archive extracted 0 files")
 
     extracted_items = os.listdir(extract_dir)
+    content_root = extract_dir
     if len(extracted_items) == 1 and extracted_items[0].lower() != "src":
         single_candidate = os.path.join(extract_dir, extracted_items[0])
         if os.path.isdir(single_candidate) and not os.path.islink(single_candidate):
-            return single_candidate
-    return extract_dir
+            content_root = single_candidate
+    if not os.listdir(content_root):
+        raise ValueError("ZIP archive extracted 0 files")
+    return content_root, extracted_file_count
 
 
 def _run_r2_upload_commit_job(
@@ -5468,7 +5507,7 @@ def _run_r2_upload_commit_job(
     s3_client: object,
     bucket: str,
     r2_key: str,
-    bot_id: str,
+    bot_ref: str,
     folder: str,
     local_filename: str,
     target_path: str,
@@ -5492,7 +5531,9 @@ def _run_r2_upload_commit_job(
         if extract_zip and local_filename.lower().endswith(".zip"):
             _set_r2_upload_job(job_id, "extracting")
             extract_dir = os.path.join(staging_root, "extracted")
-            content_root = _extract_r2_zip_safely(local_tmp_path, extract_dir)
+            content_root, extracted_file_count = _extract_r2_zip_safely(local_tmp_path, extract_dir)
+            if extracted_file_count <= 0:
+                raise ValueError("ZIP archive extracted 0 files")
             if target_path:
                 os.makedirs(folder, exist_ok=True)
                 if not is_safe_path(folder, target_path):
@@ -5500,12 +5541,19 @@ def _run_r2_upload_commit_job(
                 dest_dir = os.path.join(folder, target_path)
                 _merge_directory_tree(content_root, dest_dir)
             else:
-                stop_bot_process(bot_id)
+                stop_bot_process(bot_ref)
                 if os.path.exists(folder):
                     shutil.rmtree(folder)
                 os.makedirs(folder, exist_ok=True)
                 for item in os.listdir(content_root):
                     shutil.move(os.path.join(content_root, item), os.path.join(folder, item))
+            logger.info(
+                "[R2_UPLOAD] job=%s bot=%s extracted=%d files into %s",
+                job_id,
+                os.path.basename(folder),
+                extracted_file_count,
+                target_path or "/",
+            )
         else:
             _set_r2_upload_job(job_id, "saving")
             os.makedirs(folder, exist_ok=True)
@@ -5517,6 +5565,13 @@ def _run_r2_upload_commit_job(
             if not is_safe_path(folder, rel_dest) or os.path.isdir(dest_path):
                 raise ValueError("Invalid upload target")
             shutil.move(local_tmp_path, dest_path)
+            logger.info(
+                "[R2_UPLOAD] job=%s bot=%s saved=%s (%d bytes)",
+                job_id,
+                os.path.basename(folder),
+                rel_dest,
+                actual_size,
+            )
 
         _set_r2_upload_job(job_id, "done", "")
     except Exception as exc:
@@ -5539,12 +5594,10 @@ def internal_upload_presign():
     if not isinstance(data, dict):
         return jsonify({"ok": False, "error": "Invalid JSON body"}), 400
 
-    bot_id = data.get("bot_id", "")
     try:
-        folder = get_bot_dir(bot_id)
+        _, safe_bot_id, folder, _ = _resolve_r2_bot_ref(data)
     except ValueError:
-        return jsonify({"ok": False, "error": "Invalid or missing bot_id"}), 400
-    safe_bot_id = os.path.basename(folder)
+        return jsonify({"ok": False, "error": "Invalid or missing bot_name/bot_id"}), 400
 
     _, key_safe_filename, fn_err = _sanitize_r2_upload_filename(data.get("filename"))
     if fn_err:
@@ -5608,24 +5661,25 @@ def internal_upload_commit():
     if not isinstance(data, dict):
         return jsonify({"ok": False, "error": "Invalid JSON body"}), 400
 
-    bot_id = data.get("bot_id", "")
     try:
-        folder = get_bot_dir(bot_id)
+        bot_ref, _, folder, allowed_prefixes = _resolve_r2_bot_ref(data)
     except ValueError:
-        return jsonify({"ok": False, "error": "Invalid or missing bot_id"}), 400
-    safe_bot_id = os.path.basename(folder)
+        return jsonify({"ok": False, "error": "Invalid or missing bot_name/bot_id"}), 400
 
     r2_key = data.get("r2_key")
-    expected_prefix = f"tmp_uploads/{safe_bot_id}/"
+    matched_prefix = next(
+        (p for p in allowed_prefixes if isinstance(r2_key, str) and r2_key.startswith(p)),
+        "",
+    )
     if (
         not isinstance(r2_key, str)
-        or not r2_key.startswith(expected_prefix)
-        or len(r2_key) <= len(expected_prefix)
+        or not matched_prefix
+        or len(r2_key) <= len(matched_prefix)
         or "\x00" in r2_key
         or "\\" in r2_key
         or ".." in r2_key.split("/")
     ):
-        return jsonify({"ok": False, "error": "Invalid r2_key for bot_id"}), 400
+        return jsonify({"ok": False, "error": "Invalid r2_key for bot"}), 400
 
     local_filename, _, fn_err = _sanitize_r2_upload_filename(data.get("filename"))
     if fn_err:
@@ -5653,7 +5707,7 @@ def internal_upload_commit():
 
     threading.Thread(
         target=_run_r2_upload_commit_job,
-        args=(job_id, s3_client, bucket, r2_key, bot_id.strip(), folder, local_filename, target_path, extract_zip),
+        args=(job_id, s3_client, bucket, r2_key, bot_ref, folder, local_filename, target_path, extract_zip),
         daemon=True,
         name=f"r2-upload-{job_id[:8]}",
     ).start()
